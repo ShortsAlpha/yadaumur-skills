@@ -1,0 +1,8 @@
+{
+  "device": "pc",
+  "devices": ["pc", "mac"],
+  "remote": "gdrive",
+  "drive_root": "claude-aktar",
+  "records_dir": "aktarim",
+  "receive_dir": "~/Downloads/aktar"
+}

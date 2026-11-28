@@ -92,7 +92,8 @@ class VaultLiveTest(unittest.TestCase):
         (self.state / "config.json").write_text(json.dumps({"roots": [str(self.job)]}), encoding="utf-8")
         gitconfig = self.tmp / "gitconfig"
         gitconfig.write_text("", encoding="utf-8")
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "VAULT_LIVE", "GIT_", "SECOND_BRAIN"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("CLAUDE", "VAULT_LIVE", "GIT_", "SECOND_BRAIN", "AKTAR"))}
         env.update(
             VAULT_LIVE_HOME=str(self.state), VAULT_LIVE_VAULT=str(self.vault),
             VAULT_LIVE_SETTINGS=str(self.tmp / "settings.json"),
@@ -628,6 +629,100 @@ class VaultLiveTest(unittest.TestCase):
         self.handoff("app", {"status": "açık", "project": "app", "from": " \n\t "}, mtime=self.t0 - 60)
         self.assertIn("from %s," % time.strftime("%Y-%m-%d %H:%M", time.localtime(self.t0 - 60)),
                       self.handoff_text(self.session_start(repo)))
+
+    # ------------------------------------------------------------ file transfers (skill aktar)
+
+    def aktar_setup(self, device="pc", **config):
+        """A local aktar config for this device; the aktar skill next to vault-live reads it."""
+        home = self.tmp / "aktar"
+        home.mkdir(exist_ok=True)
+        data = {"device": device, "vault": str(self.vault)}
+        data.update(config)
+        (home / "config.json").write_text(json.dumps(data), encoding="utf-8")
+        self.env["AKTAR_HOME"] = str(home)
+        return home
+
+    def transfer(self, tid, sender="mac", to="any", status="bekliyor", name="logo.png", note=None, raw=None):
+        """A transfer record note in <vault>/aktarim/<month>/, as aktar writes it (or `raw` text)."""
+        path = self.vault / "aktarim" / "2026-11" / ("%s_x.md" % tid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"kind": "note", "type": "aktarım", "title": "Aktarım: " + name, "transfer_id": tid,
+                "status": status, "sender": {"device": sender}, "to": to,
+                "files": [{"name": name, "size": 10, "md5": "0" * 32, "drive_path": "r/2026-11/%s_%s" % (tid, name)}],
+                "visibility": "internal", "updated": "2026-11-20"}
+        if note is not None:
+            meta["note"] = note
+        text = raw if raw is not None else "---\n%s\n---\n\n# x\n" % json.dumps(meta, ensure_ascii=False, indent=2)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_aktar_notice_lists_transfers_waiting_for_this_device(self):
+        repo = self.make_repo(self.job / "app")
+        self.assertIsNone(self.session_start(repo))  # aktar not set up: silent
+        self.aktar_setup("pc")
+        self.transfer("20261120-100000-aaaa", note="ilk\ndosya `x`")
+        self.transfer("20261121-100000-bbbb", to="pc", name="video.mp4")
+        self.transfer("20261122-100000-cccc", to="PC", name=unicodedata.normalize("NFD", "çizim.png"))
+        self.transfer("20261123-100000-dddd", name="newest.zip")
+        self.transfer("20261124-100000-eeee", to="mac")  # for another device
+        self.transfer("20261125-100000-ffff", status="alındı")  # already received
+        self.transfer("20261126-100000-9999", sender="pc")  # sent by this device
+        self.transfer("20261127-100000-1111", raw="---\n{broken\n---\n")
+        for source in ("startup", "resume", "clear"):
+            text = self.handoff_text(self.session_start(repo, source=source))
+            self.assertTrue(text.startswith("aktar: 4 file transfer(s)"), text)
+            self.assertIn("this device (pc)", text)
+            for tid in ("20261123-100000-dddd", "20261122-100000-cccc", "20261121-100000-bbbb"):
+                self.assertIn("id " + tid, text)  # the newest three
+            self.assertIn("`newest.zip` from mac", text)
+            self.assertIn(unicodedata.normalize("NFC", "`çizim.png`"), text)
+            self.assertIn("and 1 more", text)
+            self.assertIn("aktar.sh receive <id>", text)
+            self.assertNotIn("eeee", text)
+            self.assertNotIn("ffff", text)
+            self.assertNotIn("9999", text)
+            self.assertNotIn("\n", text)
+        # transfers belong to the device: any folder, also outside a project
+        self.assertIn("aktar: 4", self.handoff_text(self.session_start(self.home)))
+        self.assertIn("aktar: 4", self.handoff_text(self.session_start(self.vault)))
+        # a compaction is no new start; subagents never get it
+        text = self.handoff_text(self.session_start(repo, source="compact"))
+        self.assertNotIn("aktar", text)
+        self.assertIsNone(self.session_start(repo, more={"agent_id": "a-1"}))
+        # next to an open handoff note: both, in one JSON object
+        self.handoff("app", {"status": "açık", "project": "app"})
+        text = self.handoff_text(self.session_start(repo))
+        self.assertIn("open handoff note", text)
+        self.assertIn("aktar: 4", text)
+        self.assertFalse((self.state / "error.log").exists())
+
+    def test_aktar_notice_is_silent_or_contained_when_broken(self):
+        repo = self.make_repo(self.job / "app")
+        self.handoff("app", {"status": "açık", "project": "app"})
+        self.transfer("20261120-100000-aaaa")
+        home = self.aktar_setup("pc", vault=str(self.tmp / "missing"))
+        self.assertNotIn("aktar", self.handoff_text(self.session_start(repo)))  # no vault there
+        (home / "config.json").write_text("{not json", encoding="utf-8")
+        self.assertNotIn("aktar", self.handoff_text(self.session_start(repo)))
+        (home / "config.json").write_text(json.dumps({"vault": str(self.vault)}), encoding="utf-8")
+        self.assertNotIn("aktar", self.handoff_text(self.session_start(repo)))  # no device name
+        self.aktar_setup("pc")
+        self.assertIn("aktar: 1", self.handoff_text(self.session_start(repo)))
+        self.env["VAULT_LIVE_AKTAR"] = "off"
+        self.assertNotIn("aktar", self.handoff_text(self.session_start(repo)))
+        # a broken aktar install never costs the hook or the other reminders
+        for body in ("raise RuntimeError('boom')\n", "import sys\nsys.exit(3)\n",
+                     "def pending_notice():\n    raise ValueError('bad')\n", "pending_notice = 42\n",
+                     "def pending_notice():\n    return {'not': 'text'}\n"):
+            broken = self.tmp / "broken_aktar.py"
+            broken.write_text(body, encoding="utf-8")
+            self.env["VAULT_LIVE_AKTAR"] = str(broken)
+            text = self.handoff_text(self.session_start(repo))  # asserts exit 0 and empty stderr
+            self.assertIn("open handoff note", text)
+            self.assertNotIn("aktar", text)
+        self.assertIn("hook session-start aktar", (self.state / "error.log").read_text(encoding="utf-8"))
+        self.env["VAULT_LIVE_AKTAR"] = str(self.tmp / "no-such-aktar.py")
+        self.assertNotIn("aktar", self.handoff_text(self.session_start(repo)))
 
     # ------------------------------------------------------------ settings.json
 

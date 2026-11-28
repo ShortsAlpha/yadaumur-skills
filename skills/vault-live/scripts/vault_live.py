@@ -8,7 +8,8 @@ Hooks (written into ~/.claude/settings.json by `install-hooks`):
   hook session-start  SessionStart: record the session's cwd and baseline; right after a
                       compaction, ask the agent to checkpoint before it continues; on
                       startup/resume/clear, point the agent at an open handoff note (Devir.md
-                      with status "açık") for the project, if the vault has one.
+                      with status "açık") for the project, if the vault has one, and list file
+                      transfers waiting for this device (skill aktar; any folder, local files only).
   Subagent payloads (agent_id/agent_type) are ignored: only the main agent writes the vault.
 Agent CLI (through vault-live.sh):
   mark [--session ID] the vault is current: reset the counters of every project of this session
@@ -20,7 +21,8 @@ Hooks fail open: any error exits 0 without output (logged to <state dir>/error.l
 Python 3.9+, stdlib only. State is machine-local: ~/.claude/vault-live/{state,config}.json.
 Env for tests: VAULT_LIVE_HOME (state/config dir), VAULT_LIVE_NOW (clock, epoch seconds),
 VAULT_LIVE_SETTINGS (settings.json path), VAULT_LIVE_VAULT (one more vault path to exclude, and the
-vault searched for handoff notes instead of the default one).
+vault searched for handoff notes instead of the default one), VAULT_LIVE_AKTAR (path of aktar.py, or
+"off"; default: the aktar skill next to this one).
 Vault location: VAULT_LIVE_VAULT, else SECOND_BRAIN_DIR, else ~/second_brain, else C:/second_brain on
 Windows. Non-git project folders: list their parent folders as "roots" in config.json (default none).
 """
@@ -56,6 +58,7 @@ HANDOFF_SOURCES = ("startup", "resume", "clear")
 HANDOFF_MAX_FILES = 500  # safety cap only: a fresh clone gives every note the same recent mtime
 HANDOFF_MAX_BYTES = 8192  # the frontmatter is at the top; never read a whole large note
 HANDOFF_FROM_CHARS = 120
+AKTAR_NOTICE_CHARS = 1500
 
 
 # ---------------------------------------------------------------- basics
@@ -638,6 +641,45 @@ def handoff_reminder(root, main_root=None):
             "and mark it `devralındı`." % (root.name, when, relative))
 
 
+# ---------------------------------------------------------------- file transfers (skill aktar)
+
+def aktar_script():
+    """aktar.py of the aktar skill: VAULT_LIVE_AKTAR, else the sibling skill folder (through the
+    ~/.claude/skills link, then the resolved checkout), else None."""
+    custom = os.environ.get("VAULT_LIVE_AKTAR")
+    if custom is not None:
+        if custom.strip().lower() in ("", "0", "off"):
+            return None
+        path = Path(custom).expanduser()
+        return path if path.is_file() else None
+    here = Path(os.path.abspath(__file__)).parent
+    for scripts in (here, safe_resolve(here)):
+        path = scripts.parent.parent / "aktar" / "scripts" / "aktar.py"
+        if path.is_file():
+            return path
+    return None
+
+
+def aktar_reminder():
+    """aktar's notice about transfers waiting for this device, else None. aktar.pending_notice() reads
+    only its local config and the local vault copy (no network, no git); it is silent when aktar is
+    not set up on this device."""
+    path = aktar_script()
+    if path is None:
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("vault_live_aktar", str(path))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    notice = getattr(module, "pending_notice", None)
+    text = notice() if callable(notice) else None
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return text.strip()[:AKTAR_NOTICE_CHARS]
+
+
 # ---------------------------------------------------------------- hooks
 
 def hook_stop(payload):
@@ -707,21 +749,28 @@ def hook_session_start(payload):
             update_state(record)
     except StateUnreadable as exc:
         log_error("hook session-start", exc)  # keep state untouched, still remind after a compaction
-    if not found:
-        return None
     texts = []
-    if source == "compact":
+    if found and source == "compact":
         texts.append("vault-live: the context of this session was just compacted (project %s). Before continuing, "
                      "do a vault-live checkpoint (skill vault-live) so nothing from before the compaction is lost, "
                      "then run `%s`; if the vault is already current, just run mark."
                      % (found[0].name, mark_command(sid)))
-    if source in HANDOFF_SOURCES:
+    if found and source in HANDOFF_SOURCES:
         try:
             text = handoff_reminder(found[0], extra.get("main_root"))
             if text:
                 texts.append(text)
         except Exception as exc:  # a broken vault never costs the other reminders
             log_error("hook session-start handoff", exc)
+    if source in HANDOFF_SOURCES:  # transfers belong to the device, not the project: any folder
+        try:
+            text = aktar_reminder()
+            if text:
+                texts.append(text)
+        except BaseException as exc:  # a broken aktar install never costs the other reminders
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            log_error("hook session-start aktar", exc)
     if not texts:
         return None
     # One JSON object on stdout, whatever the number of reminders.

@@ -2,11 +2,11 @@
 
 A personal set of [Claude Code](https://docs.claude.com/en/docs/claude-code) skills, four lean subagents and three hooks, published as-is. They are what I use every day, not a polished product: read them, take what is useful, adapt the rest.
 
-- **Skills:** `agent-budget`, `usage-limits`, `codex`, `vault-live`, `devir`, `disk-cleanup`
+- **Skills:** `agent-budget`, `usage-limits`, `codex`, `vault-live`, `devir`, `aktar`, `disk-cleanup`
 - **Agents:** `coder`, `scout`, `reviewer`, `researcher`
 - **Hooks:** the agent-budget guard (PreToolUse), the vault-live checkpoint hooks (Stop, SessionStart) and the disk-cleanup reminder (SessionStart, UserPromptSubmit; macOS only)
 
-Two of the skills, `vault-live` and `devir`, are built around my own notes vault (a Git-synced Markdown "second brain") and its private `beyin.py` CLI (`note-read`, `note-edit`, `receipt`, `sync`, `context`). That CLI is not part of this repo, so those two are a reference for building something similar, not plug-and-play. The other skills and the agents work on their own.
+Two of the skills, `vault-live` and `devir`, are built around my own notes vault (a Git-synced Markdown "second brain") and its private `beyin.py` CLI (`note-read`, `note-edit`, `receipt`, `sync`, `context`). That CLI is not part of this repo, so those two are a reference for building something similar, not plug-and-play. `aktar` also keeps its records in that vault, but it only needs a Git-synced folder of Markdown notes (it uses `beyin.py` when it is there and writes the notes directly otherwise). The other skills and the agents work on their own.
 
 I work in Turkish, so some example lines in the skills (status lines, templates, trigger phrases) are Turkish. Where they define the output the skill should produce, they are kept as they are.
 
@@ -75,6 +75,22 @@ Keeps a Markdown notes vault current during very long sessions: checkpoint the p
 - **Triggers:** the agent-budget handoff threshold, a near-full context, or the user saying they are switching ("devir", "devret", ...).
 - **Depends on:** the same vault and `beyin.py` CLI as `vault-live`; the vault-live SessionStart hook points new sessions at an open handoff note.
 
+### aktar
+
+"Aktar" is Turkish for transfer. Sends binary files (a generated logo, a render, a screenshot, a folder as zip) to the user's other device through their own Google Drive with [rclone](https://rclone.org), and records each transfer as a small note in the Git-synced vault; the agent on the other device sees the record, downloads the file and verifies its MD5. Text and decisions stay vault notes, files that belong to a project go into its git repo, and binaries never go into the vault.
+
+```bash
+bash ~/.claude/skills/aktar/scripts/aktar.sh send <path...> [--to DEVICE] [--project NAME] [--note TEXT]
+bash ~/.claude/skills/aktar/scripts/aktar.sh list [--all] | receive <id|all> [--dest DIR] [--again] [--overwrite]
+bash ~/.claude/skills/aktar/scripts/aktar.sh cleanup [--days 30] [--yes] | doctor | init --device NAME
+```
+
+`send` refuses files that look like secrets (`.env*`, keys, certificates, credential/token files, private-key contents) unless `--allow-sensitive`, uploads to `<remote>:<drive_root>/<YYYY-MM>/<id>_<name>`, and writes the record only after the MD5 Drive reports matches; then it commits only that record in the vault and pushes. aktar never rebases, stashes or resets the vault: it updates it with `git fetch` + `git merge --ff-only` (skipped while another git operation runs; refused without touching anything when local edits clash or history diverged), and a rejected or offline push only warns and is left to the vault's background sync. `receive` pulls the vault, verifies every MD5 before saving, never overwrites an existing file without `--overwrite` (`--again` downloads an already received transfer again), and marks the record received. `cleanup` is a dry run unless `--yes`, and only moves the Drive files of transfers received more than N days ago to the Drive trash, and only paths that transfer itself uploaded. Records live in `<vault>/aktarim/<YYYY-MM>/` with JSON frontmatter (`status`: `bekliyor` / `alındı` / `silindi`). Settings are machine-local in `~/.claude/aktar/config.json` (`device`, `devices`, `remote`, `drive_root`, `vault`, `records_dir`, `receive_dir`, `rclone`, `vault_writer`; see `config.example.json`). Each device configures its own rclone remote (the same own OAuth client ID on all devices, `drive.file` scope recommended); the skill never creates remotes or touches credentials.
+
+- **Triggers:** "Windows'a at", "Mac'e gönder", "diğer cihaza aktar", "Drive üzerinden öbür cihaza at", a file the user needs on the other device, and the session-start notice about waiting transfers.
+- **Depends on:** rclone with a Google Drive remote on each device, git, and a Git-synced notes vault; optional `beyin.py` for writing the notes.
+- **Hook:** none of its own; the vault-live SessionStart hook lists transfers waiting for this device (see Hooks).
+
 ### disk-cleanup
 
 macOS only. Finds what coding agents and dev tools leave on the disk, shows it, and deletes only what the user approves. `scripts/disk-cleanup.sh scan` is read-only: it measures a catalog of targets and groups them by tier. **A** is cache that comes back by itself (Xcode DerivedData of deleted or long-unbuilt projects, XCTest clones, unavailable simulators, old device support files, SwiftUI previews, CoreSimulator caches, SwiftPM, CocoaPods, Homebrew, npm, pnpm, Yarn, Bun, pip, uv, Go, Gradle, node-gyp and Electron caches, old Claude Code temp folders). **B** can be rebuilt but costs real time or is a judgment call (DerivedData of recent projects, simulator runtimes no device uses, Playwright/Puppeteer browsers, Hugging Face models, `node_modules`/`.next`/`Pods`/`.build`/`target`/`.venv` and similar folders of projects with no activity for 30 days, stale agent worktrees under `<repo>/.claude/worktrees/`). A project is the folder that holds the artifact and its marker file (`package.json`, `Podfile`, `Cargo.toml`, ...); a `project_roots` entry itself is never one. Its activity is the newest file anywhere in its source tree plus the repo's git activity, including linked worktrees. Inside a git repo a folder is listed only when git ignores it and it holds no tracked file. Outside git, `build` is listed only next to an `*.xcodeproj`, `*.xcworkspace` or `build.gradle*`, because an npm project's `build/` can hold real sources. A worktree is removed only when it has no uncommitted changes and no git-ignored files other than build artifacts. **C** does not come back or belongs to another app (Xcode archives, runtimes still in use, Claude Code transcripts, Codex sessions, the Trash, files of 1 GB or more in Downloads older than 30 days); the Claude desktop VM and Time Machine local snapshots are listed for information only. Each scan also shows which items grew since the last scan and how free space changed since the last scan or cleanup. A scan takes at most about 2.5 minutes; a size not finished in time is shown as a lower bound.
@@ -116,7 +132,7 @@ bash ~/.claude/skills/agent-budget/scripts/agent-guard.sh status
 bash ~/.claude/skills/agent-budget/scripts/agent-guard.sh uninstall-hook
 ```
 
-**vault-live** (`Stop`, `SessionStart`): counts new commits and active working minutes per project since the last `mark`; at 3 commits or 90 active minutes with changes it stops the turn once with "vault checkpoint due". After a compaction it asks for a checkpoint; on startup it points at an open handoff note. It ignores the vault itself, the home folder, scratch folders and subagents. Non-git folders count as projects only under the `roots` listed in `~/.claude/vault-live/config.json` (e.g. `{"roots": ["~/code"]}`; thresholds can be set there too). State is machine-local in `~/.claude/vault-live/`.
+**vault-live** (`Stop`, `SessionStart`): counts new commits and active working minutes per project since the last `mark`; at 3 commits or 90 active minutes with changes it stops the turn once with "vault checkpoint due". After a compaction it asks for a checkpoint; on startup it points at an open handoff note and, in any folder, lists file transfers waiting for this device (skill `aktar`; local files only, silent until aktar is set up). It ignores the vault itself, the home folder, scratch folders and subagents. Non-git folders count as projects only under the `roots` listed in `~/.claude/vault-live/config.json` (e.g. `{"roots": ["~/code"]}`; thresholds can be set there too). State is machine-local in `~/.claude/vault-live/`.
 
 ```bash
 bash ~/.claude/skills/vault-live/scripts/vault-live.sh status
@@ -137,7 +153,7 @@ bash ~/.claude/skills/agent-budget/scripts/agent-guard.sh uninstall-hook
 bash ~/.claude/skills/vault-live/scripts/vault-live.sh uninstall-hooks
 bash ~/.claude/skills/disk-cleanup/scripts/disk-cleanup.sh uninstall-hook   # macOS
 # then remove the links (only the links, not their targets):
-#   macOS:   rm ~/.claude/skills/{agent-budget,codex,devir,disk-cleanup,usage-limits,vault-live} ~/.claude/agents
+#   macOS:   rm ~/.claude/skills/{agent-budget,aktar,codex,devir,disk-cleanup,usage-limits,vault-live} ~/.claude/agents
 #   Windows: in PowerShell, (Get-Item -Force <link>).Delete() for each of them
 ```
 
@@ -147,10 +163,11 @@ bash ~/.claude/skills/disk-cleanup/scripts/disk-cleanup.sh uninstall-hook   # ma
 # from the repo root; Windows: py -3 instead of python3
 python3 skills/agent-budget/scripts/test_agent_guard.py
 python3 skills/vault-live/scripts/test_vault_live.py
+python3 skills/aktar/scripts/test_aktar.py
 python3 skills/disk-cleanup/scripts/test_disk_cleanup.py
 ```
 
-The suites use temporary folders only; they never touch the real `~/.claude`, `settings.json` or vault. The disk-cleanup suite runs against a synthetic home with fake free space and never runs `xcrun`, `brew` or `npm` (git runs only on temporary repos). Its test-only environment overrides take effect only with `DISK_CLEANUP_TEST=1`.
+The suites use temporary folders only; they never touch the real `~/.claude`, `settings.json` or vault. The disk-cleanup suite runs against a synthetic home with fake free space and never runs `xcrun`, `brew` or `npm` (git runs only on temporary repos). Its test-only environment overrides take effect only with `DISK_CLEANUP_TEST=1`. The aktar suite uses a fake rclone and temporary git clones of a bare repository (so commit, pull and push run for real); when rclone is installed it also runs one round trip through rclone's local backend with a temporary rclone config, never the user's remotes or Drive.
 
 ## Known limits
 
@@ -159,6 +176,7 @@ The suites use temporary folders only; they never touch the real `~/.claude`, `s
 - Model names in the skills (Opus, Sonnet, Haiku, Fable) and their rules reflect my own setup at the time of writing.
 - The agent guard's Fable override is a plain text match: a negation ("don't use Fable") also unlocks it. Workflows that call `agent()` through an alias are not recognised.
 - `install.sh` is tested on Windows (Git Bash) and written for macOS bash 3.2; Linux should work but is untested.
+- `aktar` has been tested with a fake rclone and with rclone's local backend on Windows, not yet against a real Google Drive or on a Mac.
 - `disk-cleanup` has so far been tested only with synthetic fixtures on Windows, not on a real Mac. Its `du` sizing, the `xcrun simctl` / `brew` / `npm` / `tmutil` commands, the process check and the Full Disk Access cases still need checking on a real Mac.
 
 ## License
