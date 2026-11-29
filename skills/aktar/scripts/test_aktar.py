@@ -72,6 +72,15 @@ def remote_path(target):
     base.mkdir(parents=True, exist_ok=True)  # a configured remote's root always exists
     return base / path.strip("/") if path.strip("/") else base
 
+if cmd == "config" and pos[1:2] == ["dump"]:
+    section = {"type": "drive", "scope": "drive.file", "token": '{"access_token":"FAKE-ACCESS-VALUE"}'}
+    if not os.environ.get("FAKE_RCLONE_NO_CLIENT"):
+        section.update(client_id="fake-id.apps.example", client_secret="FAKE-CLIENT-VALUE")
+    print(json.dumps({name: section for name in REMOTES}))
+    sys.exit(0)
+if os.environ.get("FAKE_RCLONE_EXPIRED") and cmd in ("copyto", "lsjson", "lsf", "deletefile"):
+    sys.stderr.write('ERROR : couldn\'t list directory: oauth2: "invalid_grant" "Token has been expired or revoked."\n')
+    sys.exit(1)
 if cmd == "version":
     print("rclone v1.99.0-fake")
     sys.exit(0)
@@ -883,6 +892,64 @@ class AktarTest(Base):
         cfg = json.loads((home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["device"], cfg["drive_root"]), ("laptop", "transfers"))
         self.aktar("new", "init", "--device", "any", expect=1)
+
+    def test_doctor_warns_about_the_shared_client_and_expired_tokens(self):
+        _, out, _ = self.aktar("pc", "doctor")
+        self.assertNotIn("WARN", out)
+        self.assertNotIn("FAKE-ACCESS-VALUE", out)
+        self.assertNotIn("FAKE-CLIENT-VALUE", out)
+        _, out, err = self.aktar("pc", "doctor", extra={"FAKE_RCLONE_NO_CLIENT": "1"})  # a warning, not a failure
+        self.assertIn('WARN remote "gdrive:" has no client_id', out)
+        self.assertIn("being retired", out)
+        self.assertIn("rclone config update gdrive client_id=", out)
+        self.assertNotIn("FAKE-ACCESS-VALUE", out + err)
+        _, out, _ = self.aktar("pc", "doctor", extra={"FAKE_RCLONE_EXPIRED": "1"}, expect=1)
+        self.assertIn("rclone config reconnect gdrive:", out)
+        self.assertIn("expired or was revoked", out)
+        _, _, err = self.aktar("mac", "send", str(self.make_file("a.bin")), extra={"FAKE_RCLONE_EXPIRED": "1"}, expect=1)
+        self.assertIn("rclone config reconnect gdrive:", err)
+        _, out, _ = self.aktar("pc", "doctor", extra={"FAKE_RCLONE_REMOTES": "other"}, expect=1)
+        self.assertIn("rclone config create gdrive drive client_id=<id> client_secret=<secret> scope=drive.file", out)
+
+    def test_rclone_config_hint_for_the_store_python(self):
+        store = r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps\python.exe"
+        plain = r"C:\Python313\python.exe"
+        appdata = self.tmp / "appdata"
+        (appdata / "rclone").mkdir(parents=True)
+        missing = {"FAKE_RCLONE_REMOTES": "other"}
+        # a normal Python and no %APPDATA% config: only the plain missing-remote hint
+        _, out, _ = self.aktar("pc", "doctor", extra=dict(missing, AKTAR_PYTHON_EXE=plain, APPDATA=str(appdata)),
+                               expect=1)
+        self.assertNotIn(".config", out)
+        _, _, err = self.aktar("mac", "send", str(self.make_file("a.bin")),
+                               extra=dict(missing, AKTAR_PYTHON_EXE=plain, APPDATA=str(appdata)), expect=1)
+        self.assertIn("didn't find section", err)
+        self.assertIn("rclone config file", err)
+        if os.name != "nt":
+            return  # the Windows-specific advice below never appears elsewhere
+        (appdata / "rclone" / "rclone.conf").write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
+        for exe in (store, plain):
+            _, out, _ = self.aktar("pc", "doctor", extra=dict(missing, AKTAR_PYTHON_EXE=exe, APPDATA=str(appdata)),
+                                   expect=1)
+            self.assertIn(r"%USERPROFILE%\.config\rclone\rclone.conf", out)
+            self.assertIn("exists as seen from this Python", out)
+        (appdata / "rclone" / "rclone.conf").unlink()
+        _, out, _ = self.aktar("pc", "doctor", extra=dict(missing, AKTAR_PYTHON_EXE=store, APPDATA=str(appdata)),
+                               expect=1)
+        self.assertIn("this is the Microsoft Store Python", out)
+        self.assertIn("may still exist", out)
+        broken = dict(missing, AKTAR_PYTHON_EXE=store, APPDATA=str(appdata))
+        hint = r"%USERPROFILE%\.config\rclone\rclone.conf"
+        _, _, err = self.aktar("mac", "send", str(self.make_file("b.bin")), extra=broken, expect=1)
+        self.assertIn(hint, err)
+        # one transfer already received (for cleanup), one waiting (for receive), sent while rclone worked
+        done = self.sent_id(self.aktar("mac", "send", str(self.make_file("c.bin")))[1])
+        self.aktar("pc", "receive", done)
+        self.aktar("mac", "send", str(self.make_file("d.bin")))
+        _, _, err = self.aktar("pc", "receive", "all", extra=broken, expect=1)
+        self.assertIn(hint, err)
+        _, _, err = self.aktar("pc", "cleanup", "--days", "0", "--yes", extra=broken, expect=1, now=1_900_000_000)
+        self.assertIn(hint, err)
 
     def test_doctor(self):
         _, out, _ = self.aktar("pc", "doctor")

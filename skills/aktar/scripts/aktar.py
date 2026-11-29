@@ -29,7 +29,8 @@ or a diverged history is refused without touching anything), skipped while anoth
 Only the record files are committed, then `git push`; a rejected or failed push leaves the commit local for
 the vault's background sync.
 Env for tests: AKTAR_HOME, AKTAR_RCLONE (rclone command: a path or a JSON list), AKTAR_NOW (clock,
-epoch seconds), AKTAR_RETRY_SCALE (multiplies retry delays). Exit codes: 0 ok, 1 error, 2 usage,
+epoch seconds), AKTAR_RETRY_SCALE (multiplies retry delays), AKTAR_PYTHON_EXE (stands in for
+sys.executable when checking for a Microsoft Store Python). Exit codes: 0 ok, 1 error, 2 usage,
 3 refused (sensitive file).
 Python 3.9+, standard library only; Windows and macOS.
 """
@@ -385,12 +386,13 @@ class Rclone:
     def upload(self, local, path):
         code, _, err = self.run(["copyto", str(local), self.target(path)])
         if code != 0:
-            raise AktarError("upload to %s failed: %s" % (self.target(path), tail(err)))
+            raise AktarError("upload to %s failed: %s%s" % (self.target(path), tail(err), rclone_hint(self.remote, err)))
 
     def download(self, path, local):
         code, _, err = self.run(["copyto", self.target(path), str(local)])
         if code != 0:
-            raise AktarError("download of %s failed: %s" % (self.target(path), tail(err)))
+            raise AktarError("download of %s failed: %s%s" % (self.target(path), tail(err),
+                                                               rclone_hint(self.remote, err)))
 
     def stat(self, path):
         """The lsjson entry (with Hashes and, on Drive, ID) of the file at `path`; None when it is absent."""
@@ -400,7 +402,7 @@ class Rclone:
         if code == 3:  # rclone: directory not found
             return None
         if code != 0:
-            raise AktarError("cannot list %s: %s" % (self.target(folder), tail(err)))
+            raise AktarError("cannot list %s: %s%s" % (self.target(folder), tail(err), rclone_hint(self.remote, err)))
         try:
             items = json.loads(out or "[]")
         except ValueError:
@@ -415,7 +417,76 @@ class Rclone:
         """Delete one file; on Google Drive it goes to the Drive trash (forced, whatever the remote's config)."""
         code, _, err = self.run(["deletefile", "--drive-use-trash=true", self.target(path)], timeout=LIST_TIMEOUT)
         if code != 0:
-            raise AktarError("could not delete %s: %s" % (self.target(path), tail(err)))
+            raise AktarError("could not delete %s: %s%s" % (self.target(path), tail(err), rclone_hint(self.remote, err)))
+
+
+EXPIRED_TOKEN = re.compile(r"(?i)invalid_grant|token (?:has been )?expired|expired or revoked|"
+                           r"couldn't fetch token|token refresh failed")
+
+
+def token_hint(remote, err):
+    """The reconnect hint when rclone's error says the Google token expired or was revoked, else ''."""
+    if not EXPIRED_TOKEN.search(err or ""):
+        return ""
+    return (" -> the Google token expired or was revoked: run `rclone config reconnect %s:` on this device "
+            "(an app still in Testing mode needs this about weekly)" % remote)
+
+
+MISSING_SECTION = re.compile(r"(?i)didn't find section in config file")
+
+
+def store_python():
+    """True for the Microsoft Store Python (under ...\\WindowsApps\\): its MSIX packaging virtualizes %APPDATA%
+    for every child process, so rclone started from it may not see %APPDATA%\\rclone\\rclone.conf."""
+    exe = os.environ.get("AKTAR_PYTHON_EXE") or sys.executable or ""
+    return os.name == "nt" and "windowsapps" in exe.replace("/", "\\").casefold()
+
+
+def appdata_rclone_conf():
+    appdata = os.environ.get("APPDATA")
+    return Path(appdata) / "rclone" / "rclone.conf" if appdata else None
+
+
+def windows_config_hint():
+    """The fix for rclone not finding its config when run from this Python on Windows, else ''."""
+    if os.name != "nt":
+        return ""
+    conf = appdata_rclone_conf()
+    exists = conf is not None and os.path.exists(str(conf))
+    store = store_python()
+    if not (store or exists):
+        return ""
+    why = ("this is the Microsoft Store Python, which virtualizes %APPDATA% for the programs it starts" if store
+           else "a Microsoft Store Python virtualizes %APPDATA% for the programs it starts")
+    seen = ("it exists as seen from this Python" if exists
+            else "it is not visible from this Python, but may still exist outside the virtualized view")
+    return (" -> on Windows, rclone started by aktar may read a different %%APPDATA%% than your terminal (%s). "
+            "Move %s (%s) to %%USERPROFILE%%\\.config\\rclone\\rclone.conf: rclone uses that file when the "
+            "%%APPDATA%% one is missing. `rclone config file` shows which file rclone uses"
+            % (why, conf or "%APPDATA%\\rclone\\rclone.conf", seen))
+
+
+def rclone_hint(remote, err):
+    """A next step for a failed rclone command: an expired token, or a remote rclone cannot find."""
+    hint = token_hint(remote, err)
+    if hint or not MISSING_SECTION.search(err or ""):
+        return hint
+    return windows_config_hint() or (" -> rclone, as started by aktar, has no remote \"%s:\" in its config; "
+                                     "`rclone config file` shows which file it reads; run `%s doctor`" % (remote, CMD))
+
+
+def remote_settings(rclone):
+    """The rclone config of our remote as a dict, read in memory from `rclone config dump` (which includes the
+    token: never print it). None when it cannot be read."""
+    code, out, _ = rclone.run(["config", "dump"], timeout=30)
+    if code != 0:
+        return None
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        return None
+    section = data.get(rclone.remote) if isinstance(data, dict) else None
+    return section if isinstance(section, dict) else None
 
 
 def remote_md5(info):
@@ -1392,6 +1463,9 @@ def cmd_doctor(_args):
     def info(text):
         print("  --   " + text)
 
+    def caution(text):
+        print("  WARN " + text)
+
     print("aktar doctor")
     cfg, problems = load_config()
     if not cfg["exists"]:
@@ -1427,11 +1501,21 @@ def cmd_doctor(_args):
             if code != 0:
                 bad("rclone listremotes failed: %s" % tail(err))
             elif rclone.remote not in remotes:
-                bad('remote "%s:" is not configured (found: %s) -> run `rclone config` with your own Google client '
-                    'ID (see the skill\'s setup), or set "remote" in %s'
-                    % (rclone.remote, ", ".join(r + ":" for r in remotes) or "none", config_path()))
+                bad('remote "%s:" is not configured (found: %s) -> with your own Google OAuth client (the same '
+                    'client ID on every device; see the skill\'s setup): `rclone config create %s drive client_id=<id> client_secret=<secret> scope=drive.file`, '
+                    'or set "remote" in %s%s'
+                    % (rclone.remote, ", ".join(r + ":" for r in remotes) or "none", rclone.remote, config_path(),
+                       windows_config_hint().replace(" -> on Windows", ". If `rclone listremotes` in a normal "
+                                                     "terminal does list it: on Windows", 1)))
             else:
                 ok('remote "%s:" configured' % rclone.remote)
+                settings = remote_settings(rclone)
+                if settings is not None and not str(settings.get("client_id") or "").strip():
+                    caution('remote "%s:" has no client_id: it uses rclone\'s shared Google client, which is being '
+                            'retired during 2026 -> create your own OAuth client (same ID on every device), then '
+                            '`rclone config update %s client_id=<id> client_secret=<secret>` and '
+                            '`rclone config reconnect %s:`; under drive.file older uploads become invisible, so '
+                            'start with an empty drive_root' % (rclone.remote, rclone.remote, rclone.remote))
                 folder = rclone.target(rclone.root)
                 code, out, err = rclone.run(["lsjson", "--max-depth", "1", "--no-mimetype", folder], timeout=120)
                 if code == 0:
@@ -1447,11 +1531,11 @@ def cmd_doctor(_args):
                         info("Drive root %s does not exist yet; the first send creates it (with the drive.file "
                              "scope rclone only sees folders it created itself)" % folder)
                     else:
-                        bad("remote %s is not listable: %s -> `rclone config reconnect %s:`"
-                            % (rclone.target(""), tail(err2), rclone.remote))
+                        bad("remote %s is not listable: %s%s" % (rclone.target(""), tail(err2), token_hint(
+                            rclone.remote, err2) or " -> check the login: `rclone config reconnect %s:`" % rclone.remote))
                 else:
-                    bad("Drive root %s is not listable: %s -> check the token: `rclone config reconnect %s:`"
-                        % (folder, tail(err), rclone.remote))
+                    bad("Drive root %s is not listable: %s%s" % (folder, tail(err), token_hint(rclone.remote, err) or
+                        " -> check the login: `rclone config reconnect %s:`" % rclone.remote))
         except AktarError as exc:
             bad(str(exc))
     vault = cfg["vault_path"]
