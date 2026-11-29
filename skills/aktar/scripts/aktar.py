@@ -18,10 +18,12 @@ Commands (through aktar.sh):
   doctor         rclone, remote, Drive root, vault and device name, with next steps
   init --device NAME [...]
                  write the local config
-  notice         the session-start notice (local only; the vault-live hook calls pending_notice())
+  notice         the session-start notice (the vault-live hook calls pending_notice()): the local vault copy
+                 plus the records already fetched for its upstream, after a short read-only `git fetch`
 
 Local config (never in the repo): ~/.claude/aktar/config.json; AKTAR_HOME overrides the folder.
-Keys: device, devices, remote, drive_root, vault, records_dir, receive_dir, rclone, vault_writer.
+Keys: device, devices, remote, drive_root, vault, records_dir, receive_dir, rclone, vault_writer,
+notice_fetch_s.
 Records are written with the vault's `beyin.py note-edit` when the vault has one, else directly.
 Vault git: aktar never rebases, stashes or resets. send/list/receive/cleanup first bring the vault up to
 date with `git fetch` + `git merge --ff-only @{u}` (non-destructive: unrelated local edits stay, an overlap
@@ -52,7 +54,8 @@ import uuid
 sys.dont_write_bytecode = True
 
 DEFAULTS = {"device": "", "devices": [], "remote": "gdrive", "drive_root": "claude-aktar", "vault": "",
-            "records_dir": "aktarim", "receive_dir": "~/Downloads/aktar", "rclone": "", "vault_writer": "auto"}
+            "records_dir": "aktarim", "receive_dir": "~/Downloads/aktar", "rclone": "", "vault_writer": "auto",
+            "notice_fetch_s": 1.5}
 STATUS_PENDING, STATUS_RECEIVED, STATUS_DELETED = "bekliyor", "alındı", "silindi"
 RECORD_TYPE = "aktarım"
 ANY = "any"
@@ -65,6 +68,9 @@ RECORD_MAX_BYTES = 262144
 NOTICE_MAX_FILES = 300  # newest record notes read by the session-start notice
 NOTICE_MAX_MONTHS = 3  # ... from the newest month folders only; `list` reads everything
 NOTICE_BUDGET_S = 0.3  # and never longer than this (the hook has a few seconds for everything)
+NOTICE_FETCH_MAX_S = 3.0  # "notice_fetch_s" (how long the notice waits for its git fetch) is capped at this
+NOTICE_FETCH_FRESH_S = 60  # no notice fetch when the vault fetched (FETCH_HEAD) or the notice started one this recently
+NOTICE_GIT_S = 1.0  # the notice's other git commands (rev-parse, ls-tree, cat-file) together
 NOTICE_MAX_BYTES = 65536
 NOTICE_ITEMS = 3
 NOTE_CHARS = 500
@@ -250,7 +256,12 @@ def load_config():
     for key, value in raw.items():
         if key not in DEFAULTS:
             continue  # unknown keys (comments) are ignored
-        if key == "devices":
+        if key == "notice_fetch_s":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < float("inf"):
+                cfg[key] = min(float(value), NOTICE_FETCH_MAX_S)
+            else:
+                problems.append('"notice_fetch_s" must be a number of seconds (0 turns the notice's fetch off)')
+        elif key == "devices":
             if isinstance(value, list) and all(isinstance(item, str) for item in value):
                 cfg[key] = [nfc(item).strip() for item in value if item.strip()]
             else:
@@ -698,9 +709,14 @@ def read_record(path, max_bytes=RECORD_MAX_BYTES):
         raw = handle.read(max_bytes + 1)
     if len(raw) > max_bytes:
         return None, None
+    return parse_record(raw), raw
+
+
+def parse_record(raw):
+    """The NFC-normalized frontmatter of a transfer record's bytes, else None."""
     meta = split_frontmatter(raw.decode("utf-8", "replace"))
     meta = nfc(meta) if meta is not None else None
-    return (meta, raw) if is_record(meta) else (None, raw)
+    return meta if is_record(meta) else None
 
 
 def record_paths(root, limit=None, months=None):

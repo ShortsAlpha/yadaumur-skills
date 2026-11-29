@@ -40,7 +40,7 @@ Opus xhigh subagents cost several times a Sonnet or Haiku one; parallel agents b
 
 ## 4. Pick model + effort per subagent
 
-First: does it need a subagent at all? Every subagent pays a startup cost before doing anything (measured 2026-11-14, a no-tool one-line Haiku reply): `general-purpose` ~55k tokens, the lean types (`coder`, `scout`, `reviewer`, `researcher`) ~13k. Prefer the lean types. A non-code lookup you can finish in ~1–3 small tool calls is cheaper done inline. Code changes are always delegated (see 4b), however small: batch them instead. Otherwise spawn for breadth (many files/pages), parallelism, or an independent read.
+First: does it need a subagent at all? Every subagent pays a startup cost before doing anything (measured 2026-11-14, a no-tool one-line Haiku reply): `general-purpose` ~55k tokens, the lean types (`coder`, `scout`, `reviewer`, `researcher`) ~13k. Prefer the lean types. A non-code lookup you can finish in ~1–3 small tool calls is cheaper done inline. In Ekip mode code changes are always delegated, however small: batch them instead; in Tek mode you make them yourself (see 4b). Otherwise spawn for breadth (many files/pages), parallelism, or an independent read.
 
 Classify each subagent's task, not the whole job. Be stingy with Haiku: the user does not want "it's simple" to become a reflex.
 - **Mechanical** (Haiku): pure retrieval or transformation with nothing to judge and an output nobody acts on blindly - list/locate files, grep for a symbol, copy data out of a known place, rename/format/convert by a fixed rule. If the subagent must interpret, choose, summarise for a decision, write prose or code, or if a mistake would be silent: it is not mechanical.
@@ -73,17 +73,25 @@ Classify each subagent's task, not the whole job. Be stingy with Haiku: the user
 - Parallelism: no extra limit beyond the session's own guidance in Green and Yellow; in Red (after the user chose to continue) 1 subagent at a time and no workflows, unless the user says otherwise.
 - If the user names a model/effort for this request, use theirs (and warn if the state is Red).
 
-## 4b. Orchestrator mode (the user's standing rule)
+## 4b. Work mode: Tek (solo) or Ekip (team) — the user picks once per session
 
-The main agent the user talks to is the decision-maker between the user and the subagents. It **never writes or edits code or scripts itself**, and keeps its own context small:
+**Ask once, right before the first real work** (user's choice, 2026-11-29). When you are about to start the session's first job that edits code or scripts (not for questions, lookups or notes), ask one question with AskUserQuestion, your recommendation first:
+- **Tek:** you do the job yourself. Recommend it for a small, clear change (about 1–2 files, minutes of work).
+- **Ekip:** the orchestrator mode below. Recommend it for anything bigger, multi-file, long, or risky (hooks, data deletion, settings, auth).
+
+Don't ask when the user's message already says which ("tek yap", "ekiple yap"). The answer holds for the whole session: don't ask again and don't suggest switching; the user changes it if they want.
+
+**Tek mode:** read, edit and run the checks yourself. Verify with a real check that exercises the change (the rule in `agents/coder.md`), keep reads targeted (everything you read stays in this conversation's context), and spawn a `scout` only for a wide search. For a risky change (hooks, data deletion, settings, auth), offer a `reviewer` pass before reporting.
+
+**Ekip mode (orchestrator):** the main agent the user talks to is the decision-maker between the user and the subagents. It **doesn't write or edit code or scripts itself**, and keeps its own context small:
 - **Delegate with the lean agent types** (defined in this repo's `agents/` folder, linked as `~/.claude/agents/`; they load only the tools they need, so they start much smaller than `general-purpose`): `coder` (writes/edits code and scripts, runs tests), `scout` (read-only: find, read, explain, summarise files/logs/vault), `reviewer` (independent check of a coder's work: diff, tests, bugs), `researcher` (web/docs research). Their frontmatter defaults match the default column; still pass `model` + `effort` from the table on every spawn. If a type is missing (session started before it existed), use `general-purpose` with the same model/effort and paste the role's rules into the brief.
 - **Brief like a peer:** goal, exact files/area, constraints, how to verify, and the report format. The subagent sees nothing of the conversation. Shape the brief to the model it runs on (section 4c).
 - **Read reports, not files.** Don't open large files or full diffs yourself; send a `scout` to read and a `reviewer` to verify. Small reads (a config value, a short file, `git diff --stat`) are fine.
 - **Verify before reporting to the user:** anything non-trivial a `coder` did gets a `reviewer` pass (same tier as the work, at least sonnet·high); report the reviewer's verdict, not the coder's claim.
 - **Batch small edits:** several tiny code changes go to one `coder` brief, not one spawn each (each spawn has a fixed startup cost).
-- The main agent may still write non-code text itself: vault notes, plans, short messages, prompt/config files for agents and skills.
+- In both modes the main agent writes non-code text itself: vault notes, plans, short messages, prompt/config files for agents and skills.
 
-## 4c. Brief by model (user's choice, 2026-11-15: main session on Fable 5.2, subagents on Opus / Sonnet / Haiku)
+## 4c. Brief by model (subagents on Opus / Sonnet / Haiku)
 
 A subagent knows only its brief and its agent file, so the **facts** are the same for every model: the goal and why it matters, the exact files/area, constraints, what "done" means, the report format. Don't thin these out for a stronger model. What changes with the model is how much of the **method and the judgment calls** you settle for it:
 - **Opus 5.5 (and Fable, when the user asked for it): outcome brief.** The facts, then let it choose the method. No step-by-step recipe unless the order really matters, no CAPS / "CRITICAL" / "don't be lazy" / "think hard": current models follow such text literally, and over-prescriptive prompts lower their quality. Leave judgment calls to it unless the user already made them, and pass those decisions on as decided.
@@ -94,7 +102,7 @@ A subagent knows only its brief and its agent file, so the **facts** are the sam
   - Pass a reviewer's conditions to a coder only where they apply.
   - Ask for the report in plain, self-contained sentences, key point first, within the line limit.
 
-**Main session on Fable 5.2** (the user's default model for talking to you): `high` effort is the right level; `xhigh` only for genuinely hard turns (gains above `high` are uneven, the cost isn't). Fable delegates readily: the "does it need a subagent" check in section 4 still applies, and don't send a reviewer to re-check your own notes or plans. Fable also draws from the regular weekly limit and costs about twice Opus per token, so in Red mention once that switching the main session to Opus 5.5 would stretch the budget (the user decides; you don't change it).
+**Main session model:** the user talks to you on Opus 5.5 at `xhigh` (user's choice, 2026-11-29: a Fable 5.2 main session used up weekly limits too fast). Don't suggest Fable for the main session. If the user does pick Fable for a session: `high` effort is the right level, `xhigh` only for genuinely hard turns; Fable delegates readily, so the "does it need a subagent" check in section 4 still applies, and don't send a reviewer to re-check your own notes or plans.
 
 ## 5. Codex as an option when Claude is tight
 

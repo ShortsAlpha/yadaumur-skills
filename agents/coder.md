@@ -1,6 +1,6 @@
 ---
 name: coder
-description: Implements code changes from a self-contained brief - edits, new files, refactors, bug fixes, tests, scripts - and verifies them by running the relevant build/tests. Use for any writing or editing of code or scripts; the main agent orchestrates and never edits code itself.
+description: Implements code changes from a self-contained brief - edits, new files, refactors, bug fixes, tests, scripts - and verifies them by running the relevant build/tests. Use for writing or editing code or scripts when the session runs in Ekip (team) mode, where the main agent orchestrates and doesn't edit code itself.
 tools: Read, Edit, Write, Glob, Grep, Bash, PowerShell
 model: opus
 effort: high
