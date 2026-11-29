@@ -9,7 +9,8 @@ Hooks (written into ~/.claude/settings.json by `install-hooks`):
                       compaction, ask the agent to checkpoint before it continues; on
                       startup/resume/clear, point the agent at an open handoff note (Devir.md
                       with status "açık") for the project, if the vault has one, and list file
-                      transfers waiting for this device (skill aktar; any folder, local files only).
+                      transfers waiting for this device (skill aktar; any folder; a short read-only
+                      fetch of the vault's upstream, never a merge).
   Subagent payloads (agent_id/agent_type) are ignored: only the main agent writes the vault.
 Agent CLI (through vault-live.sh):
   mark [--session ID] the vault is current: reset the counters of every project of this session
@@ -59,6 +60,10 @@ HANDOFF_MAX_FILES = 500  # safety cap only: a fresh clone gives every note the s
 HANDOFF_MAX_BYTES = 8192  # the frontmatter is at the top; never read a whole large note
 HANDOFF_FROM_CHARS = 120
 AKTAR_NOTICE_CHARS = 1500
+# The macOS hook timeout (5 s, install-hooks) covers this whole process: aktar's notice (2 s at most on its
+# own) must also be done by this many seconds after vault_live was loaded.
+AKTAR_HOOK_DEADLINE_S = 3.5
+STARTED = time.monotonic()
 
 
 # ---------------------------------------------------------------- basics
@@ -662,8 +667,11 @@ def aktar_script():
 
 def aktar_reminder():
     """aktar's notice about transfers waiting for this device, else None. aktar.pending_notice() reads
-    only its local config and the local vault copy (no network, no git); it is silent when aktar is
-    not set up on this device."""
+    its local config, the vault's working tree and the vault's upstream branch after a short, read-only
+    `git fetch` (bounded by aktar's "notice_fetch_s", 1.5 s at most; a slower fetch goes on detached,
+    nothing waits for it; never a merge, never a credential prompt), all within 2 s and before
+    AKTAR_HOOK_DEADLINE_S after this hook started. It never raises and is silent when aktar is not set up
+    on this device."""
     path = aktar_script()
     if path is None:
         return None
@@ -674,7 +682,14 @@ def aktar_reminder():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     notice = getattr(module, "pending_notice", None)
-    text = notice() if callable(notice) else None
+    if not callable(notice):
+        return None
+    import inspect
+    try:
+        takes_deadline = "deadline" in inspect.signature(notice).parameters
+    except (TypeError, ValueError):
+        takes_deadline = False
+    text = notice(deadline=STARTED + AKTAR_HOOK_DEADLINE_S) if takes_deadline else notice()
     if not isinstance(text, str) or not text.strip():
         return None
     return text.strip()[:AKTAR_NOTICE_CHARS]

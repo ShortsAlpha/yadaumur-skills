@@ -80,6 +80,15 @@ def bridge_receipt_session(cwd, session_id):
     return hashlib.sha256(json.dumps([str(cwd), session_id]).encode()).hexdigest()[:24]
 
 
+# A stand-in for ssh: waits SLOW_SSH_S seconds, then serves the repository with git upload-pack.
+SLOW_SSH = r'''
+import os, shlex, subprocess, sys, time
+time.sleep(float(os.environ.get("SLOW_SSH_S", "0")))
+words = shlex.split(sys.argv[-1])
+sys.exit(subprocess.call(["git", words[0][len("git-"):]] + words[1:]))
+'''
+
+
 class VaultLiveTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="vl-", dir=str(BASE))).resolve()
@@ -105,6 +114,12 @@ class VaultLiveTest(unittest.TestCase):
         self.t0 = int(time.time())
 
     def tearDown(self):
+        for _ in range(60):  # a fetch aktar's notice left running may still be ending (Windows)
+            try:
+                _rmtree(self.tmp)
+                return
+            except OSError:
+                time.sleep(0.5)
         _rmtree(self.tmp)
 
     # ------------------------------------------------------------ helpers
@@ -642,9 +657,10 @@ class VaultLiveTest(unittest.TestCase):
         self.env["AKTAR_HOME"] = str(home)
         return home
 
-    def transfer(self, tid, sender="mac", to="any", status="bekliyor", name="logo.png", note=None, raw=None):
+    def transfer(self, tid, sender="mac", to="any", status="bekliyor", name="logo.png", note=None, raw=None,
+                 vault=None):
         """A transfer record note in <vault>/aktarim/<month>/, as aktar writes it (or `raw` text)."""
-        path = self.vault / "aktarim" / "2026-11" / ("%s_x.md" % tid)
+        path = (vault or self.vault) / "aktarim" / "2026-11" / ("%s_x.md" % tid)
         path.parent.mkdir(parents=True, exist_ok=True)
         meta = {"kind": "note", "type": "aktarım", "title": "Aktarım: " + name, "transfer_id": tid,
                 "status": status, "sender": {"device": sender}, "to": to,
@@ -694,6 +710,93 @@ class VaultLiveTest(unittest.TestCase):
         text = self.handoff_text(self.session_start(repo))
         self.assertIn("open handoff note", text)
         self.assertIn("aktar: 4", text)
+        self.assertFalse((self.state / "error.log").exists())
+
+    def aktar_clone_vault(self):
+        """self.vault becomes a clone of a bare repository; another clone pushes a transfer record for pc.
+        Returns the commit the vault's upstream reaches once fetched."""
+        bare = self.tmp / "vault.git"
+        self.git(self.tmp, "init", "-q", "--bare", str(bare))
+        self.git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.git(self.vault, "init", "-q")
+        self.git(self.vault, "symbolic-ref", "HEAD", "refs/heads/main")
+        (self.vault / "README.md").write_text("vault\n", encoding="utf-8")
+        self.git(self.vault, "add", "-A")
+        self.git(self.vault, "commit", "-q", "-m", "seed")
+        self.git(self.vault, "remote", "add", "origin", str(bare))
+        self.git(self.vault, "push", "-q", "-u", "origin", "main")
+        other = self.tmp / "other-device"
+        self.git(self.tmp, "clone", "-q", str(bare), str(other))
+        self.transfer("20261128-164000-abcd", to="pc", name="logo.png", vault=other)
+        self.git(other, "add", "-A")
+        self.git(other, "commit", "-q", "-m", "aktar: gönderildi")
+        self.git(other, "push", "-q")
+        self.bare = bare
+        return self.rev(other, "HEAD")
+
+    def rev(self, repo, name):
+        return subprocess.run(["git", "-C", str(repo), "rev-parse", name], env=self.env, stdout=subprocess.PIPE,
+                              timeout=30).stdout.decode().strip()
+
+    def wait_for_upstream(self, target, limit=60):
+        """Until the vault's origin/main is `target`: the fetch aktar's notice started has finished."""
+        deadline = time.monotonic() + limit
+        while self.rev(self.vault, "origin/main") != target and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.rev(self.vault, "origin/main"), target)
+
+    def test_aktar_notice_sees_a_transfer_pushed_minutes_ago(self):
+        """The vault is a clone and the other device just pushed a record: the notice fetches (read-only)
+        and lists it without merging anything into the vault."""
+        target = self.aktar_clone_vault()
+        (self.vault / "draft.md").write_text("local, untracked\n", encoding="utf-8")
+        self.aktar_setup("pc")
+        repo = self.make_repo(self.job / "app")
+
+        def snapshot():
+            files = {p.relative_to(self.vault).as_posix(): p.read_bytes() for p in self.vault.rglob("*")
+                     if p.is_file() and ".git" not in p.relative_to(self.vault).parts}
+            index = (self.vault / ".git" / "index").read_bytes()
+            status = subprocess.run(["git", "-C", str(self.vault), "status", "--porcelain=v2"],
+                                    env=dict(self.env, GIT_OPTIONAL_LOCKS="0"), stdout=subprocess.PIPE).stdout
+            return files, index, status, self.rev(self.vault, "HEAD")
+
+        before = snapshot()
+        result = self.session_start(repo)
+        if result is None:  # a loaded machine: the fetch outlived its budget; the next session gets it
+            self.wait_for_upstream(target)
+            result = self.session_start(repo)
+        text = self.handoff_text(result)
+        self.assertTrue(text.startswith("aktar: 1 file transfer(s)"), text)
+        self.assertIn("`logo.png` from mac", text)
+        self.assertIn("id 20261128-164000-abcd", text)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.rev(self.vault, "origin/main"), target)
+        self.assertFalse((self.vault / "aktarim").exists())
+        self.assertFalse((self.vault / ".git" / "FETCH_HEAD").exists())
+        self.assertFalse((self.state / "error.log").exists())
+
+    def test_aktar_notice_keeps_the_hook_fast_while_a_fetch_is_slow(self):
+        """The hook as Claude Code runs it (a process with stdout and stderr piped): with a fetch that takes
+        8 s, it still returns well inside the macOS hook timeout (5 s), and the fetch finishes afterwards."""
+        target = self.aktar_clone_vault()
+        script = self.tmp / "slow_ssh.py"
+        script.write_text(SLOW_SSH, encoding="utf-8")
+        self.git(self.vault, "remote", "set-url", "origin", "fakehost:" + str(self.bare).replace("\\", "/"))
+        word = lambda path: '"%s"' % str(path).replace("\\", "/")
+        self.env.update(GIT_SSH_COMMAND="%s %s" % (word(sys.executable), word(script)), GIT_SSH_VARIANT="simple",
+                        SLOW_SSH_S="8")
+        self.aktar_setup("pc")
+        repo = self.make_repo(self.job / "app")
+        start = time.monotonic()
+        result = self.session_start(repo)  # asserts exit 0 and an empty stderr
+        elapsed = time.monotonic() - start
+        self.assertIsNone(result)  # nothing local yet, and the fetch is not done
+        self.assertLess(elapsed, 5.0)
+        self.assertNotEqual(self.rev(self.vault, "origin/main"), target)  # still running when the hook returned
+        self.wait_for_upstream(target)
+        text = self.handoff_text(self.session_start(repo))
+        self.assertIn("id 20261128-164000-abcd", text)
         self.assertFalse((self.state / "error.log").exists())
 
     def test_aktar_notice_is_silent_or_contained_when_broken(self):

@@ -9,6 +9,7 @@ round trip against rclone's local backend (skipped otherwise).
 Run: py -3 test_aktar.py   (macOS: python3 test_aktar.py)
 """
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -17,8 +18,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unicodedata
 import unittest
+from unittest import mock
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -966,6 +970,602 @@ class AktarTest(Base):
         self.assertIn('remote "gdrive:" is not configured', out)
         _, out, _ = self.aktar("pc", "doctor", extra={"AKTAR_RCLONE": json.dumps(["no-such-rclone-binary"])}, expect=1)
         self.assertIn("!!", out)
+
+
+def _aktar_module():
+    """aktar.py imported in this process (for the in-process notice tests)."""
+    sys.path.insert(0, str(HERE))
+    try:
+        import aktar
+        return aktar
+    finally:
+        sys.path.pop(0)
+
+
+FAKE_SSH = r'''
+import json, os, shlex, subprocess, sys, time
+log = os.environ.get("FAKE_SSH_LOG")
+if log:
+    info = {name: os.environ.get(name) for name in ("GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "SSH_ASKPASS",
+            "SSH_ASKPASS_REQUIRE", "GCM_INTERACTIVE", "DISPLAY", "GIT_CONFIG_PARAMETERS")}
+    info["new_session"] = hasattr(os, "getsid") and os.getsid(0) != int(os.environ.get("FAKE_SSH_PARENT_SID", "-1"))
+    with open(log, "a", encoding="utf-8") as out:
+        out.write(json.dumps(info) + "\n")
+time.sleep(float(os.environ.get("FAKE_SSH_SLEEP", "0")))
+words = shlex.split(sys.argv[-1])  # "git-upload-pack '<path>'"
+sys.exit(subprocess.call(["git", words[0][len("git-"):]] + words[1:]))
+'''
+
+FAKE_HELPER = r'''
+import json, os, sys
+with open(os.environ["FAKE_HELPER_LOG"], "a", encoding="utf-8") as out:
+    out.write(json.dumps({"args": sys.argv[1:], "GCM_INTERACTIVE": os.environ.get("GCM_INTERACTIVE"),
+                          "GIT_TERMINAL_PROMPT": os.environ.get("GIT_TERMINAL_PROMPT"),
+                          "GIT_CONFIG_PARAMETERS": os.environ.get("GIT_CONFIG_PARAMETERS")}) + "\n")
+sys.stdin.read()
+'''
+
+FAKE_ASKPASS = r'''
+import os, sys
+with open(os.environ["FAKE_ASKPASS_LOG"], "a", encoding="utf-8") as out:
+    out.write("asked %r\n" % sys.argv[1:])
+print("secret-from-askpass")
+'''
+
+
+def _shell_word(path):
+    return '"%s"' % str(path).replace("\\", "/")
+
+
+class NoticeFetchTest(Base):
+    """The session-start notice: a read-only fetch, then the working tree and the upstream branch together."""
+
+    def setUp(self):
+        super().setUp()
+        self.mod = _aktar_module()
+
+    def tearDown(self):
+        # a fetch left running detached may still hold the vault as its working folder (Windows)
+        for _ in range(120):
+            try:
+                _rmtree(self.tmp)
+                return
+            except OSError:
+                time.sleep(0.5)
+        _rmtree(self.tmp)
+
+    # ------------------------------------------------------------ helpers
+
+    def set_config(self, device, **values):
+        path = self.devices[device]["home"] / "config.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.update(values)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def put_record(self, device, tid, status="bekliyor", sender="mac", to="any", name="x.bin", push=True):
+        """A record note in `device`'s vault, committed and pushed unless push=False."""
+        vault = self.devices[device]["vault"]
+        if push:
+            self.git(vault, "pull", "-q")
+        path = vault / "aktarim" / ("%s-%s" % (tid[:4], tid[4:6])) / ("%s_%s" % (tid, name + ".md"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"kind": "note", "type": "aktarım", "title": "Aktarım: " + name, "transfer_id": tid, "status": status,
+                "sender": {"device": sender}, "to": to,
+                "files": [{"name": name, "size": 3, "md5": "0" * 32, "drive_path": "claude-aktar/x/%s_%s" % (tid, name)}]}
+        path.write_text("---\n%s\n---\n\n# x\n" % json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        if push:
+            self.git(vault, "add", "-A")
+            self.git(vault, "commit", "-q", "-m", "record " + tid)
+            self.git(vault, "push", "-q")
+        return path
+
+    def env_for(self, device, extra=None):
+        env = dict(self.env, AKTAR_HOME=str(self.devices[device]["home"]))
+        env.update(extra or {})
+        return env
+
+    def settle(self, device, limit=60):
+        """Wait until the fetch the notice left running (its pid is in the stamp) has ended; True when there
+        was one to wait for. A fetch that is still running after `limit` seconds fails the test."""
+        try:
+            pid = json.loads((self.devices[device]["home"] / "notice-fetch.stamp").read_text(encoding="utf-8"))["pid"]
+        except (OSError, ValueError, KeyError):
+            return False
+        waited, deadline = False, time.monotonic() + limit
+        while pid and self.mod.pid_alive(pid):
+            waited = True
+            self.assertLess(time.monotonic(), deadline, "the notice's fetch did not end within %d s" % limit)
+            time.sleep(0.1)
+        return waited
+
+    def waiting(self, device, extra=None, settle=True):
+        """(ids waiting for `device`, seconds) from the notice's own code, in this process: errors surface.
+        With settle, a fetch that outlived the notice's budget (a slow, loaded machine) is waited for and the
+        notice read again (without fetching: the stamp is fresh), so the result does not depend on timing."""
+        with mock.patch.dict(os.environ, self.env_for(device, extra), clear=True):
+            cfg, problems = self.mod.load_config()
+            self.assertEqual(problems, [])
+            start = time.monotonic()
+            found = self.mod.notice_records(cfg, self.mod.NOTICE_MAX_FILES)
+            elapsed = time.monotonic() - start
+            if settle and self.settle(device):
+                found = self.mod.notice_records(cfg, self.mod.NOTICE_MAX_FILES)
+            return [record.id for record in self.mod.pending_versions(found, cfg["device"])], elapsed
+
+    def notice_cli(self, device):
+        """`aktar notice` as a process; settled like waiting()."""
+        _, out, err = self.aktar(device, "notice")
+        if self.settle(device):
+            _, out, err = self.aktar(device, "notice")
+        return out, err
+
+    def fetch_outcome(self, device, extra=None):
+        """What notice_fetch did for `device` (off, fresh, running-before, done, running, ...)."""
+        vault = self.devices[device]["vault"]
+        with mock.patch.dict(os.environ, self.env_for(device, extra), clear=True):
+            cfg, _ = self.mod.load_config()
+            return self.mod.notice_fetch(vault, vault / ".git", cfg["notice_fetch_s"],
+                                         time.monotonic() + self.mod.NOTICE_TOTAL_S)[0]
+
+    def age_fetch(self, device, seconds=600):
+        """FETCH_HEAD and the notice's own fetch stamp `seconds` old: past 60 s the next notice fetches again
+        (unless the fetch it left running is still alive and younger than NOTICE_FETCH_PID_S)."""
+        old = time.time() - seconds
+        for path in (self.devices[device]["vault"] / ".git" / "FETCH_HEAD",
+                     self.devices[device]["home"] / "notice-fetch.stamp"):
+            if path.exists():
+                os.utime(str(path), (old, old))
+
+    def upstream(self, device):
+        return self.git(self.devices[device]["vault"], "rev-parse", "origin/main").strip()
+
+    def wait_for_upstream(self, device, target, limit=60):
+        deadline = time.monotonic() + limit
+        while self.upstream(device) != target and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(self.upstream(device), target)
+
+    def snapshot(self, vault):
+        """Working tree files, index, HEAD and `git status`: what the notice must never change."""
+        files = {}
+        for path in sorted(vault.rglob("*")):
+            rel = path.relative_to(vault)
+            if rel.parts[0] != ".git":
+                files[rel.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "dir"
+        index = hashlib.sha256((vault / ".git" / "index").read_bytes()).hexdigest()
+        head = (vault / ".git" / "HEAD").read_text(encoding="utf-8")
+        done = subprocess.run(["git", "-C", str(vault), "status", "--porcelain=v2", "--untracked-files=all"],
+                              env=dict(self.env, GIT_OPTIONAL_LOCKS="0"), stdout=subprocess.PIPE, timeout=60)
+        return {"files": files, "index": index, "head": head, "status": done.stdout,
+                "rev": self.git(vault, "rev-parse", "HEAD"), "refs": self.git(vault, "for-each-ref", "refs/heads")}
+
+    def fake_ssh_remote(self, device, sleep=0.0):
+        """`device` fetches over a fake ssh that waits `sleep` seconds, then serves the bare repository."""
+        script = self.tmp / "fake_ssh.py"
+        script.write_text(FAKE_SSH, encoding="utf-8")
+        self.git(self.devices[device]["vault"], "remote", "set-url", "origin",
+                 "fakehost:" + str(self.bare).replace("\\", "/"))
+        return {"GIT_SSH_COMMAND": "%s %s" % (_shell_word(sys.executable), _shell_word(script)),
+                "GIT_SSH_VARIANT": "simple", "FAKE_SSH_SLEEP": str(sleep), "FAKE_SSH_LOG": str(self.tmp / "ssh.log"),
+                "FAKE_SSH_PARENT_SID": str(os.getsid(0)) if hasattr(os, "getsid") else "-1"}
+
+    # ------------------------------------------------------------ tests
+
+    def test_notice_sees_a_pushed_record_without_merging(self):
+        pc = self.devices["pc"]["vault"]
+        (pc / "README.md").write_text("local unsaved edit\n", encoding="utf-8")
+        (pc / "draft.md").write_text("untracked\n", encoding="utf-8")
+        local = self.put_record("pc", "20261120-100000-aaaa", push=False)  # a local, uncommitted record
+        before = self.snapshot(pc)
+        old_upstream = self.upstream("pc")
+        tid = "20261128-164000-bbbb"
+        self.put_record("mac", tid, to="pc", name="logo.png")
+        out, err = self.notice_cli("pc")
+        self.assertEqual(err, "")
+        self.assertIn("aktar: 2 file transfer(s)", out)
+        self.assertIn("`logo.png` from mac", out)
+        self.assertIn("id " + tid, out)
+        self.assertIn("id 20261120-100000-aaaa", out)
+        self.assertLess(out.index(tid), out.index("20261120-100000-aaaa"))  # newest first
+        self.assertEqual(self.snapshot(pc), before)  # HEAD, index, working tree and status byte for byte
+        self.assertNotEqual(self.upstream("pc"), old_upstream)  # only the remote-tracking ref moved
+        self.assertEqual(self.upstream("pc"), self.git(self.devices["mac"]["vault"], "rev-parse", "HEAD").strip())
+        self.assertFalse((pc / ".git" / "FETCH_HEAD").exists())  # --no-write-fetch-head: a running pull reads it
+        self.assertFalse(list((pc / "aktarim").glob("2026-11/*bbbb*")))
+        self.assertTrue(local.exists())
+        # the next session within a minute does not fetch again, and still sees it
+        self.assertEqual(self.fetch_outcome("pc"), "fresh")
+        ids, _ = self.waiting("pc")
+        self.assertEqual(ids, [tid, "20261120-100000-aaaa"])
+        self.assertEqual(self.snapshot(pc), before)
+
+    def test_the_notice_process_returns_while_a_slow_fetch_runs(self):
+        """The hook-safety claim at process level: `aktar notice` with stdout and stderr piped (as a hook
+        runs it) returns within its budget while the fetch is still running, and the fetch ends later."""
+        pc = self.devices["pc"]["vault"]
+        self.put_record("pc", "20261120-100000-aaaa", push=False)
+        tid = "20261128-100000-bbbb"
+        self.put_record("mac", tid)
+        target = self.git(self.devices["mac"]["vault"], "rev-parse", "HEAD").strip()
+        extra = self.fake_ssh_remote("pc", sleep=8)
+        old = self.upstream("pc")
+        start = time.monotonic()
+        _, out, err = self.aktar("pc", "notice", extra=extra)  # subprocess.run with pipes: waits for EOF too
+        elapsed = time.monotonic() - start
+        self.assertEqual(err, "")
+        self.assertIn("aktar: 1 file transfer(s)", out)  # the local record now; the fetch is not done
+        self.assertNotIn(tid, out)
+        self.assertLess(elapsed, self.mod.NOTICE_TOTAL_S + 2.5)  # + interpreter start-up on a loaded machine
+        self.assertEqual(self.upstream("pc"), old)  # returned while the fetch was still running
+        self.assertTrue(self.settle("pc"), "the fetch should have outlived the notice")
+        self.wait_for_upstream("pc", target)  # the detached fetch finished on its own
+        _, out, _ = self.aktar("pc", "notice", extra=extra)
+        self.assertIn("id " + tid, out)
+        self.assertEqual(len((self.tmp / "ssh.log").read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_status_only_moves_forward(self):
+        pc = self.devices["pc"]["vault"]
+        first, second, third = "20261120-100000-aaaa", "20261121-100000-bbbb", "20261122-100000-cccc"
+        self.put_record("mac", first, to="pc")
+        self.put_record("mac", second)
+        self.git(pc, "pull", "-q")
+        self.age_fetch("pc")
+        self.assertEqual(self.waiting("pc")[0], [second, first])
+        # received here, the push failed: local alındı, upstream still bekliyor
+        self.put_record("pc", first, status="alındı", to="pc", push=False)
+        self.age_fetch("pc")
+        self.assertEqual(self.waiting("pc")[0], [second])
+        # received on another device and pushed, not merged here: local bekliyor, upstream alındı
+        self.put_record("mac", second, status="alındı")
+        self.put_record("mac", third)
+        self.age_fetch("pc")
+        self.assertEqual(self.waiting("pc")[0], [third])
+        self.assertIn("bekliyor", (pc / "aktarim" / "2026-11" / ("%s_x.bin.md" % second)).read_text(encoding="utf-8"))
+        # deleted counts the same
+        self.put_record("mac", third, status="silindi")
+        self.age_fetch("pc")
+        self.assertEqual(self.waiting("pc")[0], [])
+        out, err = self.notice_cli("pc")
+        self.assertEqual((out, err), ("", ""))
+
+    def test_a_recent_fetch_skips_the_fetch(self):
+        pc = self.devices["pc"]["vault"]
+        self.git(pc, "fetch", "-q")  # FETCH_HEAD written now, as the vault's own sync does
+        upstream = self.upstream("pc")
+        tid = "20261128-100000-aaaa"
+        self.put_record("mac", tid)
+        self.assertEqual(self.waiting("pc")[0], [])
+        self.assertEqual(self.upstream("pc"), upstream)
+        self.assertFalse((self.devices["pc"]["home"] / "notice-fetch.stamp").exists())
+        self.age_fetch("pc")
+        self.assertEqual(self.waiting("pc")[0], [tid])
+        self.assertTrue((self.devices["pc"]["home"] / "notice-fetch.stamp").exists())
+        # the notice's own stamp counts too (its fetch does not write FETCH_HEAD)
+        later = "20261128-110000-bbbb"
+        self.put_record("mac", later)
+        self.assertEqual(self.fetch_outcome("pc"), "fresh")
+        self.assertEqual(self.waiting("pc")[0], [tid])
+        self.age_fetch("pc")
+        self.assertEqual(self.waiting("pc")[0], [later, tid])
+
+    def test_a_busy_vault_skips_the_fetch(self):
+        pc = self.devices["pc"]["vault"]
+        self.put_record("pc", "20261120-100000-aaaa", push=False)
+        tid = "20261128-100000-bbbb"
+        self.put_record("mac", tid)
+        upstream = self.upstream("pc")
+        git_dir = pc / ".git"
+        stamp_file = self.devices["pc"]["home"] / "notice-fetch.stamp"
+        for name in ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+            marker = git_dir / name
+            if name.startswith("rebase"):
+                marker.mkdir()
+            else:
+                marker.write_text("", encoding="utf-8")
+            try:
+                self.assertEqual(self.fetch_outcome("pc"), "busy", name)
+                self.assertEqual(self.waiting("pc")[0], ["20261120-100000-aaaa"], name)
+                self.assertEqual(self.upstream("pc"), upstream, name)
+                self.assertFalse(stamp_file.exists(), name)
+            finally:
+                marker.rmdir() if marker.is_dir() else marker.unlink()
+        self.assertEqual(self.waiting("pc")[0], [tid, "20261120-100000-aaaa"])
+
+    def test_an_unreachable_remote_falls_back_fast(self):
+        pc = self.devices["pc"]["vault"]
+        self.put_record("pc", "20261120-100000-aaaa", push=False)
+        for url in (str(self.tmp / "no-such-remote.git"), "https://127.0.0.1:9/vault.git"):
+            self.git(pc, "remote", "set-url", "origin", url)
+            self.age_fetch("pc")
+            ids, elapsed = self.waiting("pc")
+            self.assertEqual(ids, ["20261120-100000-aaaa"], url)
+            self.assertLess(elapsed, self.mod.NOTICE_TOTAL_S + 1.0, url)
+            out, err = self.notice_cli("pc")
+            self.assertEqual(err, "")
+            self.assertIn("aktar: 1 file transfer(s)", out)
+
+    def test_a_slow_fetch_is_left_running_and_the_next_session_benefits(self):
+        pc = self.devices["pc"]["vault"]
+        self.set_config("pc", notice_fetch_s=0.5)
+        self.put_record("pc", "20261120-100000-aaaa", push=False)
+        tid = "20261128-100000-bbbb"
+        self.put_record("mac", tid)
+        target = self.git(self.devices["mac"]["vault"], "rev-parse", "HEAD").strip()
+        extra = self.fake_ssh_remote("pc", sleep=4)
+        before = self.snapshot(pc)
+        ids, elapsed = self.waiting("pc", extra, settle=False)
+        self.assertEqual(ids, ["20261120-100000-aaaa"])  # the fetch is not done yet: local data now
+        self.assertLess(elapsed, 0.5 + 1.5)
+        # the fetch was not killed: it finishes on its own, detached
+        self.wait_for_upstream("pc", target)
+        # the next session (the stamp is fresh, no new fetch) sees the record
+        ids, elapsed = self.waiting("pc", extra)
+        self.assertEqual(ids, [tid, "20261120-100000-aaaa"])
+        self.assertEqual(self.snapshot(pc), before)
+        self.assertEqual(len((self.tmp / "ssh.log").read_text(encoding="utf-8").splitlines()), 1)
+        # what the fetch's ssh saw: nothing that could prompt
+        (info,) = [json.loads(line) for line in (self.tmp / "ssh.log").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(info["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual((info["GIT_ASKPASS"], info["SSH_ASKPASS"], info["SSH_ASKPASS_REQUIRE"]), ("", "", "never"))
+        self.assertEqual(info["GCM_INTERACTIVE"], "never")
+        self.assertIsNone(info["DISPLAY"])
+        if hasattr(os, "getsid"):
+            self.assertTrue(info["new_session"])  # no controlling terminal
+        # while the fetch it left running is alive, no second one, also after the 60 s window ...
+        self.settle("pc")
+        self.age_fetch("pc")
+        self.assertEqual(self.fetch_outcome("pc", extra), "running")
+        self.age_fetch("pc", 90)
+        self.assertEqual(self.fetch_outcome("pc", extra), "running-before")
+        # ... but a pid older than NOTICE_FETCH_PID_S is not trusted, and a fetch that ended is no reason
+        self.age_fetch("pc", self.mod.NOTICE_FETCH_PID_S + 60)
+        self.assertEqual(self.fetch_outcome("pc", extra), "running")
+        self.settle("pc")
+        self.age_fetch("pc", 90)
+        self.assertIn(self.fetch_outcome("pc", dict(extra, FAKE_SSH_SLEEP="0")), ("done", "running"))
+        self.settle("pc")
+
+    def test_budget_zero_means_no_fetch(self):
+        pc = self.devices["pc"]["vault"]
+        self.set_config("pc", notice_fetch_s=0)
+        tid = "20261128-100000-aaaa"
+        self.put_record("mac", tid)
+        self.assertEqual(self.waiting("pc")[0], [])
+        self.assertFalse((self.devices["pc"]["home"] / "notice-fetch.stamp").exists())
+        self.assertEqual(self.fetch_outcome("pc"), "off")
+        # what another fetch already brought in is still read, without merging
+        self.git(pc, "fetch", "-q")
+        self.assertEqual(self.waiting("pc")[0], [tid])
+        self.assertFalse((pc / "aktarim").exists())
+        # invalid values are a config problem (the notice stays silent); large ones are capped
+        for bad in ("soon", -1, True):
+            self.set_config("pc", notice_fetch_s=bad)
+            _, out, _ = self.aktar("pc", "notice")
+            self.assertEqual(out, "", bad)
+        huge = '{"device": "pc", "vault": %s, "notice_fetch_s": 1%s}' % (json.dumps(str(pc)), "0" * 400)
+        for raw in (json.dumps({"device": "pc", "vault": str(pc), "notice_fetch_s": 60}), huge):
+            (self.devices["pc"]["home"] / "config.json").write_text(raw, encoding="utf-8")
+            with mock.patch.dict(os.environ, self.env_for("pc"), clear=True):
+                cfg, problems = self.mod.load_config()  # an integer far beyond any float: capped, no crash
+            self.assertEqual((problems, cfg["notice_fetch_s"]), ([], self.mod.NOTICE_FETCH_MAX_S))
+            _, out, err = self.aktar("pc", "list", "--no-pull")  # exit 0
+            self.assertEqual(err, "")
+            self.assertIn("nothing is waiting for pc", out)
+
+    def test_no_upstream(self):
+        pc = self.devices["pc"]["vault"]
+        self.put_record("pc", "20261120-100000-aaaa", push=False)
+        self.put_record("mac", "20261128-100000-bbbb")
+        self.git(pc, "branch", "--unset-upstream")
+        self.assertEqual(self.waiting("pc")[0], ["20261120-100000-aaaa"])
+        self.assertFalse((self.devices["pc"]["home"] / "notice-fetch.stamp").exists())
+        _, out, err = self.aktar("pc", "notice")
+        self.assertEqual(err, "")
+        self.assertIn("aktar: 1 file transfer(s)", out)
+        # not a git repository at all: the working tree only
+        _rmtree(pc / ".git")
+        self.assertEqual(self.waiting("pc")[0], ["20261120-100000-aaaa"])
+
+    def test_the_total_time_and_the_callers_deadline_are_kept(self):
+        pc = self.devices["pc"]["vault"]
+        self.put_record("pc", "20261120-100000-aaaa", push=False)
+        extra = self.fake_ssh_remote("pc", sleep=6)
+        with mock.patch.dict(os.environ, self.env_for("pc", extra), clear=True):
+            start = time.monotonic()
+            text = self.mod.pending_notice(deadline=start + 1.0)  # a hook with little time left
+            elapsed = time.monotonic() - start
+        self.assertIn("aktar: 1 file transfer(s)", text)
+        self.assertLess(elapsed, 1.0 + 1.0)
+        self.settle("pc")
+        log = self.tmp / "ssh.log"
+        fetches = len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+        # a deadline already gone: nothing is read or started, silent
+        self.age_fetch("pc")
+        with mock.patch.dict(os.environ, self.env_for("pc", extra), clear=True):
+            self.assertIsNone(self.mod.pending_notice(deadline=time.monotonic() - 1))
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0, fetches)
+
+    def test_credentials_are_never_asked_for(self):
+        pc = self.devices["pc"]["vault"]
+        self.put_record("pc", "20261120-100000-aaaa", push=False)
+
+        class Deny(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="vault"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Deny)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        helper, askpass = self.tmp / "helper.py", self.tmp / "askpass.py"
+        helper.write_text(FAKE_HELPER, encoding="utf-8")
+        askpass.write_text(FAKE_ASKPASS, encoding="utf-8")
+        self.git(pc, "remote", "set-url", "origin", "http://127.0.0.1:%d/vault.git" % server.server_address[1])
+        self.git(pc, "config", "credential.helper", "!%s %s" % (_shell_word(sys.executable), _shell_word(helper)))
+        script = "%s %s" % (_shell_word(sys.executable), _shell_word(askpass))
+        extra = {"FAKE_HELPER_LOG": str(self.tmp / "helper.log"), "FAKE_ASKPASS_LOG": str(self.tmp / "askpass.log"),
+                 "GIT_ASKPASS": script, "SSH_ASKPASS": script, "DISPLAY": ":0", "GCM_INTERACTIVE": "always"}
+        ids, elapsed = self.waiting("pc", extra, settle=False)
+        self.assertEqual(ids, ["20261120-100000-aaaa"])
+        self.assertLess(elapsed, self.mod.NOTICE_TOTAL_S + 1.0)
+        # the fetch ends by itself (a prompt would wait for an answer forever)
+        self.settle("pc", limit=30)
+        self.assertFalse((self.tmp / "askpass.log").exists())
+        calls = [json.loads(line) for line in (self.tmp / "helper.log").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertEqual(call["GCM_INTERACTIVE"], "never")
+            self.assertEqual(call["GIT_TERMINAL_PROMPT"], "0")
+            self.assertIn("credential.interactive", call["GIT_CONFIG_PARAMETERS"])
+        self.assertNotIn("store", [call["args"][-1] for call in calls if call["args"]])
+
+    def test_ssh_is_kept_non_interactive(self):
+        pc = self.devices["pc"]["vault"]
+        seen = []
+
+        class Done:
+            pid = None
+
+            def wait(self, timeout=None):
+                return 0
+
+        def capture(argv, cwd, env):
+            seen.append((argv, env))
+            return Done()
+
+        real_git_bytes = self.mod.git_bytes
+
+        def config_times_out(vault, args, *rest, **kwargs):
+            return (None, b"") if args[:1] == ["config"] else real_git_bytes(vault, args, *rest, **kwargs)
+
+        def fetch():
+            return self.mod.notice_fetch(pc, pc / ".git", 1.0, time.monotonic() + 5)[0]
+
+        with mock.patch.dict(os.environ, self.env_for("pc"), clear=True), \
+                mock.patch.object(self.mod, "start_detached", capture):
+            self.assertEqual(fetch(), "done")
+            self.git(pc, "config", "core.sshCommand", "ssh -i my-key")
+            self.age_fetch("pc")
+            fetch()
+            self.age_fetch("pc")
+            os.environ["GIT_SSH"] = "plink"
+            self.git(pc, "config", "--unset", "core.sshCommand")
+            fetch()
+            del os.environ["GIT_SSH"]
+            self.age_fetch("pc")
+            with mock.patch.object(self.mod, "git_bytes", config_times_out):
+                fetch()
+            self.age_fetch("pc")
+            with mock.patch.object(self.mod, "git_version", lambda deadline: (2, 28)):
+                self.assertEqual(fetch(), "old-git")  # no --no-write-fetch-head: no fetch at all
+            with mock.patch.object(self.mod, "git_version", lambda deadline: None):
+                self.assertEqual(fetch(), "old-git")
+        (argv, first), (_, second), (_, third), (_, fourth) = seen
+        self.assertEqual(first["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+        self.assertNotIn("GIT_SSH_COMMAND", second)  # the user's own core.sshCommand is used as it is
+        self.assertNotIn("GIT_SSH_COMMAND", third)
+        self.assertEqual(fourth["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")  # unknown counts as unset
+        self.assertIn("fetch", argv)
+        self.assertIn("--no-write-fetch-head", argv)
+        self.assertNotIn("merge", argv)
+        self.assertNotIn("pull", argv)
+        self.assertIn("credential.interactive=never", argv)
+
+    def test_pid_liveness(self):
+        self.assertTrue(self.mod.pid_alive(os.getpid()))
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(self.mod.pid_alive(child.pid))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertFalse(self.mod.pid_alive(child.pid))
+        stamp_file = self.devices["pc"]["home"] / "notice-fetch.stamp"
+        for text in ("", "{bad", '{"pid": "1"}', '{"pid": true}', '{"pid": -4}', "[]"):
+            stamp_file.write_text(text, encoding="utf-8")
+            self.assertFalse(self.mod.fetch_running(stamp_file, time.time()), text)
+
+    # ------------------------------------------------------------ receive on a vault that is behind
+
+    def test_receive_explains_a_vault_that_is_behind(self):
+        pc = self.devices["pc"]["vault"]
+        (pc / "README.md").write_text("local unsaved edit\n", encoding="utf-8")
+        self.remote_edit_on("mac", "README.md", "remote edit\n")
+        tid = self.sent_id(self.aktar("mac", "send", str(self.make_file("a.bin")), "--to", "pc")[1])
+        head = self.git(pc, "rev-parse", "HEAD").strip()
+        _, out, err = self.aktar("pc", "receive", tid, expect=1)
+        self.assertIn("is on the vault's remote but not in the vault yet", err)
+        self.assertIn("clash with the remote's changes", err)
+        self.assertNotIn("no transfer", err)
+        self.assertEqual(self.git(pc, "rev-parse", "HEAD").strip(), head)
+        self.assertEqual(self.records("pc"), [])  # no record file was written
+        self.assertFalse(self.devices["pc"]["inbox"].exists() and any(self.devices["pc"]["inbox"].iterdir()))
+        _, out, err = self.aktar("pc", "receive", "all", expect=1)
+        self.assertIn("1 more transfer(s) for pc are on the vault's remote", err)
+        self.assertIn(tid, err)
+        self.assertNotIn("nothing is waiting", out)
+        self.assertEqual(self.records("pc"), [])
+        # an unknown id is still "not found"
+        _, _, err = self.aktar("pc", "receive", "20991231-000000-ffff", expect=1)
+        self.assertIn("no transfer", err)
+        # diverged history: the reason says so
+        self.git(pc, "checkout", "--", "README.md")
+        (pc / "local.md").write_text("local\n", encoding="utf-8")
+        self.git(pc, "add", "local.md")
+        self.git(pc, "commit", "-q", "-m", "local work")
+        _, _, err = self.aktar("pc", "receive", tid, expect=1)
+        self.assertIn("1 local commit(s) that are not on the remote yet", err)
+        self.assertEqual(self.records("pc"), [])
+
+    def test_receive_ambiguous_prefix_is_not_reported_as_behind(self):
+        pc = self.devices["pc"]["vault"]
+        t0 = 1_800_000_000
+        ids = [self.sent_id(self.aktar("mac", "send", str(self.make_file("%d.bin" % n)), now=t0)[1]) for n in (1, 2)]
+        self.assertEqual(ids[0][:15], ids[1][:15])
+        self.git(pc, "pull", "-q")
+        (pc / "README.md").write_text("local unsaved edit\n", encoding="utf-8")
+        self.remote_edit_on("mac", "README.md", "remote edit\n")
+        third = self.sent_id(self.aktar("mac", "send", str(self.make_file("3.bin")), now=t0)[1])
+        _, _, err = self.aktar("pc", "receive", ids[0][:15], expect=1)
+        self.assertIn("matches 2 transfers", err)
+        self.assertNotIn("on the vault's remote", err)
+        _, _, err = self.aktar("pc", "receive", third, expect=1)
+        self.assertIn("is on the vault's remote but not in the vault yet", err)
+
+    def test_receive_does_not_redo_a_transfer_received_elsewhere(self):
+        pc = self.devices["pc"]["vault"]
+        tid = self.sent_id(self.aktar("mac", "send", str(self.make_file("a.bin")))[1])
+        self.git(pc, "pull", "-q")
+        (record,) = self.records("pc")
+        raw = record.read_bytes()
+        (pc / "local.md").write_text("local\n", encoding="utf-8")  # a local commit: no fast-forward
+        self.git(pc, "add", "local.md")
+        self.git(pc, "commit", "-q", "-m", "local work")
+        # received on a third device and pushed
+        third = self.add_device("ipad")
+        path = next((third / "aktarim").glob("*/*.md"))
+        path.write_text(path.read_text(encoding="utf-8").replace('"bekliyor"', '"alındı"'), encoding="utf-8")
+        self.git(third, "commit", "-q", "-am", "received elsewhere")
+        self.git(third, "push", "-q")
+        _, out, err = self.aktar("pc", "receive", tid, expect=1)
+        self.assertIn("already alındı on the vault's remote", err)
+        self.assertIn("local commit(s)", err)
+        self.assertEqual(record.read_bytes(), raw)
+        self.assertFalse(self.devices["pc"]["inbox"].exists() and any(self.devices["pc"]["inbox"].iterdir()))
+
+    def remote_edit_on(self, device, name, text):
+        vault = self.devices[device]["vault"]
+        self.git(vault, "pull", "-q")
+        (vault / name).write_text(text, encoding="utf-8")
+        self.git(vault, "commit", "-q", "-am", "edit " + name)
+        self.git(vault, "push", "-q")
 
 
 def _real_rclone():

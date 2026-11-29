@@ -18,10 +18,13 @@ Commands (through aktar.sh):
   doctor         rclone, remote, Drive root, vault and device name, with next steps
   init --device NAME [...]
                  write the local config
-  notice         the session-start notice (local only; the vault-live hook calls pending_notice())
+  notice         the session-start notice (the vault-live hook calls pending_notice()): the local vault copy
+                 plus the records already fetched for its upstream, after a short read-only `git fetch`
+                 (at most "notice_fetch_s", 1.5 s; the whole notice within 2 s)
 
 Local config (never in the repo): ~/.claude/aktar/config.json; AKTAR_HOME overrides the folder.
-Keys: device, devices, remote, drive_root, vault, records_dir, receive_dir, rclone, vault_writer.
+Keys: device, devices, remote, drive_root, vault, records_dir, receive_dir, rclone, vault_writer,
+notice_fetch_s.
 Records are written with the vault's `beyin.py note-edit` when the vault has one, else directly.
 Vault git: aktar never rebases, stashes or resets. send/list/receive/cleanup first bring the vault up to
 date with `git fetch` + `git merge --ff-only @{u}` (non-destructive: unrelated local edits stay, an overlap
@@ -52,7 +55,8 @@ import uuid
 sys.dont_write_bytecode = True
 
 DEFAULTS = {"device": "", "devices": [], "remote": "gdrive", "drive_root": "claude-aktar", "vault": "",
-            "records_dir": "aktarim", "receive_dir": "~/Downloads/aktar", "rclone": "", "vault_writer": "auto"}
+            "records_dir": "aktarim", "receive_dir": "~/Downloads/aktar", "rclone": "", "vault_writer": "auto",
+            "notice_fetch_s": 1.5}
 STATUS_PENDING, STATUS_RECEIVED, STATUS_DELETED = "bekliyor", "alındı", "silindi"
 RECORD_TYPE = "aktarım"
 ANY = "any"
@@ -65,6 +69,12 @@ RECORD_MAX_BYTES = 262144
 NOTICE_MAX_FILES = 300  # newest record notes read by the session-start notice
 NOTICE_MAX_MONTHS = 3  # ... from the newest month folders only; `list` reads everything
 NOTICE_BUDGET_S = 0.3  # and never longer than this (the hook has a few seconds for everything)
+NOTICE_FETCH_MAX_S = 1.5  # "notice_fetch_s" (how long the notice waits for its git fetch) is capped at this
+NOTICE_TOTAL_S = 2.0  # the whole notice (files, git commands, fetch wait), whatever the config says
+NOTICE_READ_RESERVE_S = 0.4  # of that, kept for reading the upstream branch after the fetch wait
+NOTICE_FETCH_FRESH_S = 60  # no notice fetch when FETCH_HEAD or the notice's own fetch is this recent
+NOTICE_FETCH_PID_S = 300  # ... nor while the fetch it left running is alive (its pid is trusted this long)
+NOTICE_FETCH_MIN_GIT = (2, 29)  # --no-write-fetch-head; older git: no notice fetch at all
 NOTICE_MAX_BYTES = 65536
 NOTICE_ITEMS = 3
 NOTE_CHARS = 500
@@ -250,7 +260,13 @@ def load_config():
     for key, value in raw.items():
         if key not in DEFAULTS:
             continue  # unknown keys (comments) are ignored
-        if key == "devices":
+        if key == "notice_fetch_s":
+            # int and float compare exactly (a huge int never goes through float()); NaN and inf fail
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < float("inf"):
+                cfg[key] = float(min(value, NOTICE_FETCH_MAX_S))
+            else:
+                problems.append('"notice_fetch_s" must be a number of seconds (0 turns the notice fetch off)')
+        elif key == "devices":
             if isinstance(value, list) and all(isinstance(item, str) for item in value):
                 cfg[key] = [nfc(item).strip() for item in value if item.strip()]
             else:
@@ -698,9 +714,14 @@ def read_record(path, max_bytes=RECORD_MAX_BYTES):
         raw = handle.read(max_bytes + 1)
     if len(raw) > max_bytes:
         return None, None
+    return parse_record(raw), raw
+
+
+def parse_record(raw):
+    """The NFC-normalized frontmatter of a transfer record's bytes, else None."""
     meta = split_frontmatter(raw.decode("utf-8", "replace"))
     meta = nfc(meta) if meta is not None else None
-    return (meta, raw) if is_record(meta) else (None, raw)
+    return meta if is_record(meta) else None
 
 
 def record_paths(root, limit=None, months=None):
@@ -990,6 +1011,11 @@ def git_busy(vault):
     folder = git_dir(vault)
     if folder is None:
         return "cannot find the vault's .git folder"
+    return busy_reason(folder)
+
+
+def busy_reason(folder):
+    """git_busy for a known .git folder."""
     for name, why in (("index.lock", "another git process is running (index.lock)"),
                       ("rebase-merge", "a rebase is in progress"), ("rebase-apply", "a rebase is in progress"),
                       ("MERGE_HEAD", "a merge is in progress"), ("CHERRY_PICK_HEAD", "a cherry-pick is in progress"),
@@ -1000,42 +1026,362 @@ def git_busy(vault):
 
 
 def update_vault(vault):
-    """Fast-forward the vault to its remote: `git fetch` + `git merge --ff-only @{u}`. True when up to date.
+    """Fast-forward the vault to its remote: `git fetch` + `git merge --ff-only @{u}`. None when up to date,
+    else why not (a short phrase that reads after "because").
 
     Never rebases, stashes or resets. Skipped with a warning while another git operation runs or without an
     upstream; when the fast-forward is refused (local edits to files the remote changed, or local commits not
     pushed yet) nothing is touched and aktar goes on with the local copy."""
     if not is_git_repo(vault):
         warn("the vault at %s is not a git repository; using the local copy" % vault)
-        return False
+        return "the vault is not a git repository"
     busy = git_busy(vault)
     if busy:
         warn("not updating the vault: %s; using the local copy (newer records may not be visible yet)" % busy)
-        return False
+        return busy
     code, upstream, _ = git(vault, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", timeout=15)
     if code != 0 or not upstream.strip():
         warn("the vault's branch has no upstream; using the local copy")
-        return False
+        return "the vault's branch has no upstream"
     code, _, err = git(vault, "fetch", "-q")
     if code != 0:
         warn("git fetch in the vault failed (offline?): %s; using the local copy (newer records may not be "
              "visible yet)" % first_line(err))
-        return False
+        return "git fetch failed (%s)" % first_line(err, 160)
     code, out, _ = git(vault, "rev-list", "--count", "HEAD..@{u}", timeout=15)
     if code == 0 and out.strip() == "0":
-        return True
+        return None
     code, _, err = git(vault, "merge", "--ff-only", "-q", "@{u}")
     if code != 0:
         warn("could not fast-forward the vault (%s); it was left untouched, continuing with the local copy: "
              "newer records may not be visible yet, and the vault's background sync will reconcile it"
              % first_line(err))
+        code, out, _ = git(vault, "rev-list", "--count", "@{u}..HEAD", timeout=15)
+        ahead = int(out.strip()) if code == 0 and out.strip().isdigit() else 0
+        if ahead:
+            return ("it has %d local commit(s) that are not on the remote yet (the histories diverged), so git "
+                    "refused to fast-forward it" % ahead)
+        return ("local edits in the vault clash with the remote's changes, so git refused to fast-forward it (%s)"
+                % first_line(err, 160))
+    return None
+
+
+def pull_vault(vault):
+    """Before reading records: fast-forward the vault when possible; else the local copy is used.
+    None when up to date, else why not (see update_vault)."""
+    return update_vault(vault)
+
+
+# ---------------------------------------------------------------- the vault's upstream, read without merging
+
+def quiet_git_env():
+    """Environment for git that must never ask anything, in a terminal or in a window: no terminal prompt,
+    no askpass program (GIT_ASKPASS and SSH_ASKPASS empty, SSH_ASKPASS_REQUIRE=never, no DISPLAY; Git for
+    Windows fills in SSH_ASKPASS only when it is unset), Git Credential Manager non-interactive
+    (GCM_INTERACTIVE=never; QUIET_GIT_CONFIG adds credential.interactive=never), and no optional index
+    refresh (GIT_OPTIONAL_LOCKS=0)."""
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", SSH_ASKPASS="", SSH_ASKPASS_REQUIRE="never",
+               GCM_INTERACTIVE="never", GIT_OPTIONAL_LOCKS="0")
+    return env
+
+
+# The notice's fetch: no credential dialog, no hooks (reference-transaction), no gc, maintenance or
+# commit-graph work, and an HTTP transfer that stalls for 30 s gives up on its own.
+QUIET_GIT_CONFIG = ("-c", "credential.interactive=never", "-c", "core.hooksPath=" + os.devnull,
+                    "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
+                    "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30")
+
+
+_DIRECT_GIT = []
+
+
+def direct_git():
+    """The git program for git_bytes. On Windows, Git for Windows' cmd\\git.exe is a launcher that starts
+    mingw64\\bin\\git.exe: killing the launcher leaves the real git running with our pipe open, so the real
+    one is used when it is there (read-only commands need nothing the launcher sets up)."""
+    if not _DIRECT_GIT:
+        chosen = "git"
+        if os.name == "nt":
+            found = shutil.which("git")
+            if found and Path(found).parent.name.lower() == "cmd":
+                for sub in ("mingw64", "clangarm64", "mingw32"):
+                    candidate = Path(found).parent.parent / sub / "bin" / "git.exe"
+                    if candidate.is_file():
+                        chosen = str(candidate)
+                        break
+        _DIRECT_GIT.append(chosen)
+    return _DIRECT_GIT[0]
+
+
+def git_bytes(vault, args, deadline=None, data=None, timeout=GIT_TIMEOUT):
+    """(exit code, stdout bytes) of a read-only git command, bounded by `deadline` (time.monotonic()) or
+    `timeout`; (None, b"") when it cannot run or runs out of time. A command that runs out of time is killed
+    and not waited for (a pipe handed on to a child of its own could keep that wait going)."""
+    if deadline is not None:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0.02:
+            return None, b""
+    extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        process = subprocess.Popen([direct_git(), "-C", str(vault)] + list(args),
+                                   stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=quiet_git_env(), **extra)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, b""
+    try:
+        out, _ = process.communicate(data, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            process.kill()
+        except OSError:
+            pass
+        return None, b""
+    return process.returncode, out
+
+
+def tree_records(vault, ref, base, root, months=None, limit=None, max_bytes=RECORD_MAX_BYTES, deadline=None):
+    """[(sort key, Record)] for the record notes in commit `ref` under the repository path `base` (the
+    records folder), read with `git ls-tree` + `git cat-file --batch`: the working tree, the index and HEAD
+    are not involved. The same notes record_paths would pick; Record.path is where the note sits in the
+    working tree (`root` is the local records folder), whether it is there or not."""
+    code, out = git_bytes(vault, ["--literal-pathspecs", "ls-tree", "-r", "-l", "-z", "--full-tree", ref, "--", base],
+                          deadline)
+    if code != 0:
+        return []
+    folders, loose = {}, []
+    for item in out.split(b"\0"):
+        head, sep, raw_path = item.partition(b"\t")
+        fields = head.split()
+        if not sep or len(fields) != 4 or fields[1] != b"blob" or not fields[3].isdigit():
+            continue
+        path = nfc(raw_path.decode("utf-8", "replace"))
+        if not path.startswith(base + "/"):
+            continue
+        parts = path[len(base) + 1:].split("/")
+        if any(part.startswith(".") for part in parts) or not parts[-1].lower().endswith(".md"):
+            continue
+        entry = (parts[-1], fields[2].decode("ascii", "replace"), int(fields[3]))
+        if len(parts) == 2:
+            folders.setdefault(parts[0], []).append(entry)
+        elif len(parts) == 1 and not months:
+            loose.append(entry)
+    chosen = []
+    names = sorted(folders, reverse=True)
+    for month in names[:months] if months else names:
+        chosen.extend((month, entry) for entry in sorted(folders[month], reverse=True))
+        if limit and len(chosen) >= limit:
+            break
+    chosen.extend(("", entry) for entry in sorted(loose, reverse=True))
+    chosen = [item for item in (chosen[:limit] if limit else chosen) if item[1][2] <= max_bytes]
+    if not chosen:
+        return []
+    code, out = git_bytes(vault, ["cat-file", "--batch"], deadline,
+                          data="".join(entry[1] + "\n" for _, entry in chosen).encode("ascii"))
+    if code != 0:
+        return []
+    found, pos = [], 0
+    for month, (name, _, _) in chosen:
+        end = out.find(b"\n", pos)
+        if end < 0:
+            break
+        header = out[pos:end].split()
+        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+            pos = end + 1  # "<oid> missing"
+            continue
+        size = int(header[2])
+        raw, pos = out[end + 1:end + 1 + size], end + 1 + size + 1
+        meta = parse_record(raw)
+        if meta is not None:
+            found.append(((month, name), Record((root / month / name) if month else (root / name), meta)))
+    return found
+
+
+def upstream_records(cfg, months=None, limit=None, max_bytes=RECORD_MAX_BYTES, deadline=None, ref="@{u}"):
+    """tree_records of the vault's upstream branch as last fetched (`ref`), else []."""
+    vault = cfg["vault_path"]
+    code, out = git_bytes(vault, ["rev-parse", "--show-prefix"], deadline)
+    if code != 0:
+        return []
+    prefix = out.decode("utf-8", "replace").strip()
+    return tree_records(vault, ref, prefix + cfg["records_dir"], records_root(cfg), months, limit, max_bytes,
+                        deadline)
+
+
+def fresh(path, now_s):
+    """True when `path` was modified less than NOTICE_FETCH_FRESH_S ago."""
+    try:
+        age = now_s - path.stat().st_mtime
+    except OSError:
+        return False
+    return -5 <= age < NOTICE_FETCH_FRESH_S
+
+
+def git_version(deadline):
+    """(major, minor) of git, else None."""
+    code, out = git_bytes(".", ["--version"], deadline)
+    match = re.search(r"(\d+)\.(\d+)", out.decode("ascii", "replace")) if code == 0 else None
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def pid_alive(pid):
+    """True while process `pid` runs. Windows: OpenProcess + GetExitCodeProcess (os.kill would terminate it).
+    POSIX: reaps it first when it is a child of this process, then signal 0."""
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+        kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        return done == 0
+    except ChildProcessError:
+        pass  # not ours
+    except OSError:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
         return False
     return True
 
 
-def pull_vault(vault):
-    """Before reading records: fast-forward the vault when possible; else the local copy is used."""
-    return update_vault(vault)
+def fetch_running(stamp_file, now_s):
+    """True while the fetch the notice left running (its pid is in the stamp) is alive, for at most
+    NOTICE_FETCH_PID_S after it started (an older pid may belong to another process by now)."""
+    try:
+        age = now_s - stamp_file.stat().st_mtime
+        pid = json.loads(stamp_file.read_text(encoding="utf-8")).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or not -5 <= age < NOTICE_FETCH_PID_S:
+        return False
+    try:
+        return pid_alive(pid)
+    except Exception:
+        return False
+
+
+def start_detached(argv, cwd, env):
+    """Start `argv` sharing no stdin/stdout/stderr with this process and outside its terminal session, so it
+    can outlive this process (and the hook that runs it) and never reads from a terminal. POSIX: a new
+    session (no controlling terminal, so ssh cannot ask for a passphrase). Windows: a new process group with
+    a hidden console of its own, outside the caller's job object when the job allows breaking away."""
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=cwd, env=env,
+                  close_fds=True)
+    if os.name == "nt":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        try:
+            return subprocess.Popen(argv, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+        except OSError:  # the job does not allow breaking away: the fetch still runs, inside it
+            return subprocess.Popen(argv, creationflags=flags, **kwargs)
+    return subprocess.Popen(argv, start_new_session=True, **kwargs)
+
+
+def write_fetch_stamp(stamp_file, pid):
+    try:
+        stamp_file.parent.mkdir(parents=True, exist_ok=True)
+        stamp_file.write_text(json.dumps({"pid": pid, "started": stamp(now())}) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def notice_fetch(vault, folder, budget, end):
+    """A read-only `git fetch` for the session-start notice: only remote-tracking refs and objects change,
+    never the working tree, the index, HEAD or FETCH_HEAD (--no-write-fetch-head: the vault's own
+    `git pull` may be reading it). Waits at most `budget` seconds and never past `end` minus
+    NOTICE_READ_RESERVE_S; a slower fetch is not killed mid-transfer but keeps running detached, and the
+    next session sees its result. Skipped with budget 0, with git older than 2.29, while the vault is busy
+    (index.lock, a rebase, merge, cherry-pick or revert), when the vault fetched (FETCH_HEAD) or the notice
+    started a fetch less than NOTICE_FETCH_FRESH_S ago, and while the fetch it left running is alive.
+    Returns (outcome, seconds waited); outcome: off, busy, fresh, running-before, old-git, no-time, done,
+    failed, running or error."""
+    if budget <= 0:
+        return "off", 0.0
+    if busy_reason(folder):
+        return "busy", 0.0
+    stamp_file = home_dir() / "notice-fetch.stamp"
+    now_s = time.time()
+    if fresh(folder / "FETCH_HEAD", now_s) or fresh(stamp_file, now_s):
+        return "fresh", 0.0
+    if fetch_running(stamp_file, now_s):
+        return "running-before", 0.0
+    version = git_version(end)
+    if version is None or version < NOTICE_FETCH_MIN_GIT:
+        return "old-git", 0.0
+    env = quiet_git_env()
+    if not env.get("GIT_SSH_COMMAND") and not env.get("GIT_SSH"):
+        code, _ = git_bytes(vault, ["config", "--get", "core.sshCommand"], end)
+        if code != 0:  # none of the user's own (or unknown): never ask for a passphrase or a host key
+            env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+    wait = min(budget, end - time.monotonic() - NOTICE_READ_RESERVE_S)
+    if wait < 0.05:
+        return "no-time", 0.0
+    started = time.monotonic()
+    try:
+        process = start_detached(["git", "-C", str(vault)] + list(QUIET_GIT_CONFIG)
+                                 + ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+                                    "--no-write-fetch-head"], str(vault), env)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        write_fetch_stamp(stamp_file, None)
+        return "error", time.monotonic() - started
+    write_fetch_stamp(stamp_file, process.pid)
+    try:
+        code = process.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        process.returncode = -1  # left running on purpose: no "still running" warning when this object goes
+        return "running", time.monotonic() - started
+    return ("done" if code == 0 else "failed"), time.monotonic() - started
+
+
+def notice_records(cfg, limit, deadline=None):
+    """[(sort key, Record)] for the notice: the newest record notes of the working tree, then those of the
+    vault's upstream branch after a short notice_fetch. All of it within NOTICE_TOTAL_S (and `deadline`, a
+    time.monotonic() value, when the caller has one): at most NOTICE_BUDGET_S for the local files, the fetch
+    waits at most "notice_fetch_s" and leaves NOTICE_READ_RESERVE_S for reading the upstream."""
+    vault = cfg["vault_path"]
+    start = time.monotonic()
+    end = start + NOTICE_TOTAL_S if deadline is None else min(start + NOTICE_TOTAL_S, deadline)
+    found = [((record.path.parent.name, record.path.name), record)
+             for record in load_records(cfg, limit, NOTICE_MAX_BYTES, months=NOTICE_MAX_MONTHS,
+                                        deadline=min(start + NOTICE_BUDGET_S, end))]
+    code, out = git_bytes(vault, ["rev-parse", "--absolute-git-dir", "--show-prefix"], end)
+    lines = out.decode("utf-8", "replace").split("\n") if code == 0 else []
+    if len(lines) < 2 or not lines[0].strip():
+        return found  # not a git repository
+    folder, prefix = Path(lines[0].strip()), lines[1].strip()
+    code, out = git_bytes(vault, ["rev-parse", "--symbolic-full-name", "@{u}"], end)
+    upstream = out.decode("utf-8", "replace").strip() if code == 0 else ""
+    if not upstream.startswith("refs/"):
+        return found  # no upstream
+    notice_fetch(vault, folder, cfg["notice_fetch_s"], end)
+    return found + tree_records(vault, upstream, prefix + cfg["records_dir"], records_root(cfg), NOTICE_MAX_MONTHS,
+                                limit, NOTICE_MAX_BYTES, end)
+
+
+def pending_versions(found, device):
+    """The records waiting for `device`, newest first. A transfer can be there twice (working tree and
+    upstream); its status only moves forward, so it counts as waiting only when every copy says so: a
+    receive here whose push failed, or one on another device not merged here yet, is not announced."""
+    versions, newest = {}, {}
+    for key, record in found:
+        versions.setdefault(record.id, []).append(record)
+        newest[record.id] = max(newest.get(record.id, key), key)
+    waiting = [ident for ident, copies in versions.items() if all(copy.pending_for(device) for copy in copies)]
+    return [versions[ident][0] for ident in sorted(waiting, key=lambda ident: (newest[ident], ident), reverse=True)]
 
 
 def publish(vault, relatives, message):
@@ -1296,20 +1642,57 @@ def cmd_receive(args):
     rclone = Rclone(cfg).require()
     writer = Writer(cfg)
     vault = cfg["vault_path"]
-    pull_vault(vault)
+    behind = pull_vault(vault)
     records = load_records(cfg)
+    # A vault that could not be brought up to date: what its upstream already has (as last fetched) explains
+    # a transfer that is missing here, or one already received elsewhere. Records are only ever written
+    # where they exist in the working tree.
+    remote = {record.id: record for _, record in upstream_records(cfg)} if behind else {}
+    lag = "this vault copy is behind its remote, because %s" % behind
+    failures = 0
     if args.ident.strip().lower() == "all":
         chosen = [record for record in records if record.pending_for(cfg["device"])]
+        local = {record.id for record in records}
+        missing = sorted((ident for ident, record in remote.items()
+                          if ident not in local and record.pending_for(cfg["device"])), reverse=True)
+        if missing:
+            print("aktar: error: %d more transfer(s) for %s are on the vault's remote but not in the vault yet (%s): "
+                  "%s. Bring the vault up to date (its background sync, or fix that and `git pull`), then run "
+                  "receive again." % (len(missing), cfg["device"], ", ".join(missing), lag), file=sys.stderr)
+            failures += 1
         if not chosen:
-            print("aktar: nothing is waiting for %s." % cfg["device"])
-            return EXIT_OK
+            if not missing:
+                print("aktar: nothing is waiting for %s." % cfg["device"])
+            return EXIT_ERROR if failures else EXIT_OK
     else:
-        chosen = [find_record(records, args.ident)]
+        try:
+            chosen = [find_record(records, args.ident)]
+        except AktarError:
+            ident = args.ident.strip()
+            here = any(record.id == ident or (len(ident) >= 6 and record.id.startswith(ident)) for record in records)
+            upstream = None
+            if remote and not here:  # only when nothing here matches (an ambiguous prefix is its own error)
+                try:
+                    upstream = find_record(list(remote.values()), ident)
+                except AktarError:
+                    upstream = None
+            if upstream is None:
+                raise
+            raise AktarError("transfer %s is on the vault's remote but not in the vault yet: %s. Bring the vault "
+                             "up to date (its background sync, or fix that and `git pull`), then run receive again"
+                             % (upstream.id, lag))
     dest = absolute(args.dest) if args.dest else cfg["receive_path"]
     dest.mkdir(parents=True, exist_ok=True)
-    changed, failures = [], 0
+    changed = []
     for record in chosen:
         received = record.meta.get("received") if isinstance(record.meta.get("received"), dict) else {}
+        ahead = remote.get(record.id)
+        if ahead is not None and record.status_is(STATUS_PENDING) and not ahead.status_is(STATUS_PENDING):
+            print("aktar: error: %s is already %s on the vault's remote; %s. Not downloaded and the record was "
+                  "left as it is: bring the vault up to date first." % (record.id, ahead.status or "?", lag),
+                  file=sys.stderr)
+            failures += 1
+            continue
         if record.status_is(STATUS_DELETED):
             print("aktar: %s was already removed from Drive (status %s); nothing to download." % (record.id, record.status))
             failures += 1
@@ -1594,19 +1977,20 @@ def cmd_init(args):
 
 # ---------------------------------------------------------------- session-start notice
 
-def pending_notice(limit=NOTICE_MAX_FILES):
+def pending_notice(limit=NOTICE_MAX_FILES, deadline=None):
     """One short paragraph about transfers waiting for this device, else None.
 
-    Local only and bounded: reads the config and at most `limit` record notes of the local vault copy;
-    no network, no git. Never raises: the vault-live SessionStart hook calls it."""
+    Bounded: reads the config, at most `limit` record notes of the working tree, and the same folders of
+    the vault's upstream branch after a read-only `git fetch` that waits at most "notice_fetch_s" seconds;
+    all within NOTICE_TOTAL_S and `deadline` (time.monotonic(); the caller's own limit) (see notice_records).
+    Never touches the working tree, the index or HEAD, never prompts for credentials, never raises: the
+    vault-live SessionStart hook calls it."""
     try:
         cfg, problems = load_config()
-        if not cfg["exists"] or problems or not cfg["device"] or not records_root(cfg).is_dir():
+        if not cfg["exists"] or problems or not cfg["device"] or not cfg["vault_path"].is_dir():
             return None
         device = cfg["device"]
-        records = load_records(cfg, limit, NOTICE_MAX_BYTES, months=NOTICE_MAX_MONTHS,
-                               deadline=time.monotonic() + NOTICE_BUDGET_S)
-        pending = [record for record in records if record.pending_for(device)]
+        pending = pending_versions(notice_records(cfg, limit, deadline), device)
         if not pending:
             return None
         items = []
@@ -1672,7 +2056,7 @@ def build_parser():
     init.add_argument("--vault", help="notes vault path (default: $SECOND_BRAIN_DIR or ~/second_brain)")
     init.add_argument("--receive-dir", dest="receive_dir", help="default download folder (default ~/Downloads/aktar)")
     init.add_argument("--records-dir", dest="records_dir", help="vault folder for records (default aktarim)")
-    sub.add_parser("notice", help="print the session-start notice (local only)")
+    sub.add_parser("notice", help="print the session-start notice (local vault copy and its fetched upstream)")
     return parser
 
 
