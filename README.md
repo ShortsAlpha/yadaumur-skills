@@ -182,7 +182,7 @@ The suites use temporary folders only; they never touch the real `~/.claude`, `s
 - The agent guard's Fable override is a plain text match: a negation ("don't use Fable") also unlocks it. Workflows that call `agent()` through an alias are not recognised.
 - `install.sh` is tested on Windows (Git Bash) and written for macOS bash 3.2; Linux should work but is untested.
 - `aktar` has been tested with a fake rclone and with rclone's local backend on Windows, not yet against a real Google Drive or on a Mac.
-- `bulut` has been tested with rclone's local backend (plus a wrapper that fakes Drive ids and corrupted transfers) on Windows, not yet against a real Google Drive or on a Mac.
+- `bulut` has been tested with rclone's local backend (plus a wrapper that fakes Drive ids and corrupted transfers) and against a real Google Drive on Windows (folder creation, re-upload skip, rename on conflict, case-insensitive folder reuse, `ls`, `get`, `link`); not yet on a Mac, and concurrent puts from two devices only in the local tests.
 - `disk-cleanup` has so far been tested only with synthetic fixtures on Windows, not on a real Mac. Its `du` sizing, the `xcrun simctl` / `brew` / `npm` / `tmutil` commands, the process check and the Full Disk Access cases still need checking on a real Mac.
 
 ## License
