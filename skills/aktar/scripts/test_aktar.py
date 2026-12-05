@@ -764,7 +764,7 @@ class AktarTest(Base):
                 path.write_text(text.replace("claude-aktar/%s/%s_bad.bin" % (bad[:4] + "-" + bad[4:6], bad),
                                              "claude-aktar/%s/%s_good.bin" % (good[:4] + "-" + good[4:6], good)),
                                 encoding="utf-8")
-        bogus = pc / "aktarim" / "2026-11" / "bogus.md"
+        bogus = pc / "aktarim" / (bad[:4] + "-" + bad[4:6]) / "bogus.md"  # the month folder of these records
         bogus.write_text('---\n{"transfer_id": "../../x", "status": "alındı", "files": []}\n---\n', encoding="utf-8")
         self.git(pc, "add", "-A")
         self.git(pc, "commit", "-q", "-m", "tamper")

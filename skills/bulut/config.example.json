@@ -1,0 +1,5 @@
+{
+  "root": "Claude",
+  "remote": "gdrive",
+  "get_dir": "~/Downloads/bulut"
+}

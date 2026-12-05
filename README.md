@@ -2,7 +2,7 @@
 
 A personal set of [Claude Code](https://docs.claude.com/en/docs/claude-code) skills, four lean subagents and three hooks, published as-is. They are what I use every day, not a polished product: read them, take what is useful, adapt the rest.
 
-- **Skills:** `agent-budget`, `usage-limits`, `codex`, `vault-live`, `devir`, `aktar`, `disk-cleanup`
+- **Skills:** `agent-budget`, `usage-limits`, `codex`, `vault-live`, `devir`, `aktar`, `bulut`, `disk-cleanup`
 - **Agents:** `coder`, `scout`, `reviewer`, `researcher`
 - **Hooks:** the agent-budget guard (PreToolUse), the vault-live checkpoint hooks (Stop, SessionStart) and the disk-cleanup reminder (SessionStart, UserPromptSubmit; macOS only)
 
@@ -91,6 +91,10 @@ bash ~/.claude/skills/aktar/scripts/aktar.sh cleanup [--days 30] [--yes] | docto
 - **Depends on:** rclone with a Google Drive remote on each device, git, and a Git-synced notes vault; optional `beyin.py` for writing the notes.
 - **Hook:** none of its own; the vault-live SessionStart hook lists transfers waiting for this device (see Hooks).
 
+### bulut
+
+"Bulut" is Turkish for cloud. A permanent file depot on the user's own Google Drive (`<remote>:<root>/<Product>/<Topic>/[<YYYY-MM-DD>/]<files>`, root `Claude` by default) that agents drop files into and the user browses later in the Drive app: `ls` the tree, `put <paths...> --to MyApp/Screenshots [--batch LABEL | --flat] [--overwrite]`, `get`, `link`, `doctor` (all with `--json`). Folder names are matched case-, diacritic- and whitespace-insensitively and reused (duplicates are refused, never guessed), every upload and download is MD5-verified, a remote file with the same MD5 is skipped and a different one gets a free name (`--overwrite` replaces it in place and Drive keeps the old revisions forever), a name another session takes meanwhile is never replaced, secrets are refused as in `aktar`, and nothing is ever deleted: the only thing bulut removes is a file it just created whose MD5 did not match, and that goes to the Drive trash (every rclone call carries `--drive-use-trash=true`). No vault records: Drive is the source of truth. It reuses `aktar`'s scripts and rclone remote (`~/.claude/bulut/config.json` optional: `root`, `remote`, `rclone`, `get_dir`).
+
 ### disk-cleanup
 
 macOS only. Finds what coding agents and dev tools leave on the disk, shows it, and deletes only what the user approves. `scripts/disk-cleanup.sh scan` is read-only: it measures a catalog of targets and groups them by tier. **A** is cache that comes back by itself (Xcode DerivedData of deleted or long-unbuilt projects, XCTest clones, unavailable simulators, old device support files, SwiftUI previews, CoreSimulator caches, SwiftPM, CocoaPods, Homebrew, npm, pnpm, Yarn, Bun, pip, uv, Go, Gradle, node-gyp and Electron caches, old Claude Code temp folders). **B** can be rebuilt but costs real time or is a judgment call (DerivedData of recent projects, simulator runtimes no device uses, Playwright/Puppeteer browsers, Hugging Face models, `node_modules`/`.next`/`Pods`/`.build`/`target`/`.venv` and similar folders of projects with no activity for 30 days, stale agent worktrees under `<repo>/.claude/worktrees/`). A project is the folder that holds the artifact and its marker file (`package.json`, `Podfile`, `Cargo.toml`, ...); a `project_roots` entry itself is never one. Its activity is the newest file anywhere in its source tree plus the repo's git activity, including linked worktrees. Inside a git repo a folder is listed only when git ignores it and it holds no tracked file. Outside git, `build` is listed only next to an `*.xcodeproj`, `*.xcworkspace` or `build.gradle*`, because an npm project's `build/` can hold real sources. A worktree is removed only when it has no uncommitted changes and no git-ignored files other than build artifacts. **C** does not come back or belongs to another app (Xcode archives, runtimes still in use, Claude Code transcripts, Codex sessions, the Trash, files of 1 GB or more in Downloads older than 30 days); the Claude desktop VM and Time Machine local snapshots are listed for information only. Each scan also shows which items grew since the last scan and how free space changed since the last scan or cleanup. A scan takes at most about 2.5 minutes; a size not finished in time is shown as a lower bound.
@@ -153,7 +157,7 @@ bash ~/.claude/skills/agent-budget/scripts/agent-guard.sh uninstall-hook
 bash ~/.claude/skills/vault-live/scripts/vault-live.sh uninstall-hooks
 bash ~/.claude/skills/disk-cleanup/scripts/disk-cleanup.sh uninstall-hook   # macOS
 # then remove the links (only the links, not their targets):
-#   macOS:   rm ~/.claude/skills/{agent-budget,aktar,codex,devir,disk-cleanup,usage-limits,vault-live} ~/.claude/agents
+#   macOS:   rm ~/.claude/skills/{agent-budget,aktar,bulut,codex,devir,disk-cleanup,usage-limits,vault-live} ~/.claude/agents
 #   Windows: in PowerShell, (Get-Item -Force <link>).Delete() for each of them
 ```
 
@@ -164,6 +168,7 @@ bash ~/.claude/skills/disk-cleanup/scripts/disk-cleanup.sh uninstall-hook   # ma
 python3 skills/agent-budget/scripts/test_agent_guard.py
 python3 skills/vault-live/scripts/test_vault_live.py
 python3 skills/aktar/scripts/test_aktar.py
+python3 skills/bulut/scripts/test_bulut.py
 python3 skills/disk-cleanup/scripts/test_disk_cleanup.py
 ```
 
@@ -177,6 +182,7 @@ The suites use temporary folders only; they never touch the real `~/.claude`, `s
 - The agent guard's Fable override is a plain text match: a negation ("don't use Fable") also unlocks it. Workflows that call `agent()` through an alias are not recognised.
 - `install.sh` is tested on Windows (Git Bash) and written for macOS bash 3.2; Linux should work but is untested.
 - `aktar` has been tested with a fake rclone and with rclone's local backend on Windows, not yet against a real Google Drive or on a Mac.
+- `bulut` has been tested with rclone's local backend (plus a wrapper that fakes Drive ids and corrupted transfers) on Windows, not yet against a real Google Drive or on a Mac.
 - `disk-cleanup` has so far been tested only with synthetic fixtures on Windows, not on a real Mac. Its `du` sizing, the `xcrun simctl` / `brew` / `npm` / `tmutil` commands, the process check and the Full Disk Access cases still need checking on a real Mac.
 
 ## License
