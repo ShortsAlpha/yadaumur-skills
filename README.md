@@ -3,6 +3,7 @@
 A personal set of [Claude Code](https://docs.claude.com/en/docs/claude-code) skills, four lean subagents and three hooks, published as-is. They are what I use every day, not a polished product: read them, take what is useful, adapt the rest.
 
 - **Skills:** `agent-budget`, `usage-limits`, `codex`, `vault-live`, `devir`, `aktar`, `bulut`, `disk-cleanup`
+- **Third-party skills (vendored):** `ai-search-visibility`, `best-of-list-inclusion`, `seo-content-brief`, `seo-content-qa`, `title-meta-ctr`, from [RomeoSEO/seo-skills](https://github.com/RomeoSEO/seo-skills) (MIT)
 - **Agents:** `coder`, `scout`, `reviewer`, `researcher`
 - **Hooks:** the agent-budget guard (PreToolUse), the vault-live checkpoint hooks (Stop, SessionStart) and the disk-cleanup reminder (SessionStart, UserPromptSubmit; macOS only)
 
@@ -111,6 +112,20 @@ bash ~/.claude/skills/disk-cleanup/scripts/disk-cleanup.sh status | snooze [--da
 - **Depends on:** macOS; Xcode command line tools for the simulator items; each package manager only for its own command (without it, the cache folder is removed directly).
 - **Hook:** SessionStart and UserPromptSubmit (see Hooks).
 
+### Third-party SEO skills (RomeoSEO)
+
+Five skills vendored from [RomeoSEO/seo-skills](https://github.com/RomeoSEO/seo-skills) at commit `d02c9dd` (MIT, Copyright (c) 2026 Kourosh Ghaffari; each folder carries the upstream `LICENSE`). They are Markdown only, no scripts. The text is upstream's, with one added note at the end of each `SKILL.md` saying where it came from and that the library's other skills are not installed here.
+
+| Skill | What it does |
+|---|---|
+| `ai-search-visibility` | Runs a buyer prompt set on AI answer engines, measures mention and citation rates, and routes the fixes |
+| `best-of-list-inclusion` | Finds the third-party "best X" lists AI engines cite, scores them, and drafts factual pitches and corrections for a human to send |
+| `seo-content-brief` | Turns a chosen opportunity into a brief a writer can follow and QA can fail a draft against |
+| `seo-content-qa` | Scores a draft against its brief out of 40, with critical-fail checks and a PASS/FAIL verdict |
+| `title-meta-ctr` | Finds pages with impressions but weak clicks in Search Console and writes title/meta variants with a 28-day test plan |
+
+Each was read in full before it was added: no instructions aimed at the agent beyond the task, no required paid service (the DataForSEO sections are optional and ask for the user's OK before any paid call), and their ground rules reject spam tactics. To update one, copy the new upstream `SKILL.md` over it, read the diff, and keep the note.
+
 ## Agents
 
 Lean subagent definitions in `agents/`, linked as `~/.claude/agents`. Each loads only the tools it needs, so it starts with a much smaller context than `general-purpose`.
@@ -157,7 +172,7 @@ bash ~/.claude/skills/agent-budget/scripts/agent-guard.sh uninstall-hook
 bash ~/.claude/skills/vault-live/scripts/vault-live.sh uninstall-hooks
 bash ~/.claude/skills/disk-cleanup/scripts/disk-cleanup.sh uninstall-hook   # macOS
 # then remove the links (only the links, not their targets):
-#   macOS:   rm ~/.claude/skills/{agent-budget,aktar,bulut,codex,devir,disk-cleanup,usage-limits,vault-live} ~/.claude/agents
+#   macOS:   rm ~/.claude/skills/{agent-budget,aktar,bulut,codex,devir,disk-cleanup,usage-limits,vault-live,ai-search-visibility,best-of-list-inclusion,seo-content-brief,seo-content-qa,title-meta-ctr} ~/.claude/agents
 #   Windows: in PowerShell, (Get-Item -Force <link>).Delete() for each of them
 ```
 
@@ -187,4 +202,4 @@ The suites use temporary folders only; they never touch the real `~/.claude`, `s
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The five vendored SEO skills are MIT too, under their own copyright: see the `LICENSE` file in each of their folders.
