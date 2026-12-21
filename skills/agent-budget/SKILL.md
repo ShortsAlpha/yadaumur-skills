@@ -1,6 +1,6 @@
 ---
 name: agent-budget
-description: Decide, before and during any multi-step task, how much quota the work may use and which model and effort each subagent gets (Haiku / Sonnet / Opus 5.5, low→xhigh), based on the user's live Claude and Codex limits and burn rate. Use at the start of every task that will spawn subagents, run a workflow, run a big Codex or image batch, or take more than a few minutes of tool work; and again before each new wave of subagents. Warns the user when the 5-hour or weekly limit may not last; otherwise decides on its own and reports the plan in one line. Never puts a subagent on Fable unless the user asks, even when the main session runs on Fable.
+description: Decide, before and during any multi-step task, how much quota the work may use and which model and effort each subagent gets (Haiku 5.5 / Sonnet 5.6 / Opus 5.6, low→xhigh), based on the user's live Claude and Codex limits and burn rate. Use at the start of every task that will spawn subagents, run a workflow, run a big Codex or image batch, or take more than a few minutes of tool work; and again before each new wave of subagents. Warns the user when the 5-hour or weekly limit may not last; otherwise decides on its own and reports the plan in one line. Never puts a subagent on Fable unless the user asks, even when the main session runs on Fable.
 ---
 
 # Agent budget: pace the quota, right-size every subagent
@@ -54,7 +54,8 @@ Classify each subagent's task, not the whole job. Be stingy with Haiku: the user
 | Standard | opus · high (final reviewer: xhigh) | sonnet · high (Red: sonnet · medium, or Codex) |
 | Hard | opus · xhigh | opus · high (Red: opus · medium) |
 
-- `opus` = Opus 5.5. Everything that isn't mechanical runs on Opus 5.5 in every budget state (the user's standing preference), with the speed rules below deciding high vs xhigh.
+- `opus` = Opus 5.6, `sonnet` = Sonnet 5.6, `haiku` = Haiku 5.5. The Agent tool takes only these aliases, and Claude Code maps them to the 5.6 models from version 2.1.354 on. On an older version (check `claude --version`, or `CLAUDE_CODE_EXECPATH` in the desktop app) `sonnet` still starts Sonnet 5.5, and `opus` starts Opus 5.6 only when the main session itself runs on it (measured on 2.1.352): name the model that will really run in the plan line and suggest the update once.
+- Everything that isn't mechanical runs on Opus 5.6 in every budget state (the user's standing preference), with the speed rules below deciding high vs xhigh.
 - **No automatic downgrade** (user's choice, 2026-11-15): a Yellow or Red budget never moves a subagent to Sonnet, a lower effort or Codex on its own. Use the right-hand column only after the user says so ("kota az, ucuz modellere geç", "Sonnet'le devam et"), for the work they named. The budget state still drives the warning, the Red question and the handoff (sections 6–7).
 
 ### Fable rule (user's choice, 2026-11-15: a Fable main session spawned Fable subagents on its own)
@@ -94,15 +95,15 @@ Don't ask when the user's message already says which ("tek yap", "ekiple yap"). 
 ## 4c. Brief by model (subagents on Opus / Sonnet / Haiku)
 
 A subagent knows only its brief and its agent file, so the **facts** are the same for every model: the goal and why it matters, the exact files/area, constraints, what "done" means, the report format. Don't thin these out for a stronger model. What changes with the model is how much of the **method and the judgment calls** you settle for it:
-- **Opus 5.5 (and Fable, when the user asked for it): outcome brief.** The facts, then let it choose the method. No step-by-step recipe unless the order really matters, no CAPS / "CRITICAL" / "don't be lazy" / "think hard": current models follow such text literally, and over-prescriptive prompts lower their quality. Leave judgment calls to it unless the user already made them, and pass those decisions on as decided.
-- **Sonnet 5.5: outcome brief + settled choices.** The facts, plus: decide the open choices yourself (which approach, which files, what not to touch); a scope limit ("only these files; no refactors or extras, mention them in the report instead"); the exact check that proves it done (test/build command); when to stop and ask. Never write "minimize tool calls" or "use tools only if necessary": it obeys that literally and skips needed checks.
+- **Opus 5.6 (and Fable, when the user asked for it): outcome brief.** The facts, then let it choose the method. No step-by-step recipe unless the order really matters, no CAPS / "CRITICAL" / "don't be lazy" / "think hard": current models follow such text literally, and over-prescriptive prompts lower their quality. Leave judgment calls to it unless the user already made them, and pass those decisions on as decided.
+- **Sonnet 5.6: outcome brief + settled choices.** The facts, plus: decide the open choices yourself (which approach, which files, what not to touch); a scope limit ("only these files; no refactors or extras, mention them in the report instead"); the exact check that proves it done (test/build command); when to stop and ask. Never write "minimize tool calls" or "use tools only if necessary": it obeys that literally and skips needed checks.
 - **Haiku 5.5: exact procedure.** Mechanical tasks only (section 4). Exact inputs (paths, globs, patterns), the steps in order, an exact output template, and what to write when something is missing ("not found", never a guess). Add "Finish every item; don't add anything that wasn't asked." Keep the brief short: long prompts make it stop early. If it searches the web, give today's date.
 - **For every model:**
   - Keep cautions few and scoped. A "never" rule says why and carries its exception in the same sentence; name the steps that need no approval (e.g. retrying a command that is safe to repeat). Cautions pile up across briefs, notes and reviewer conditions, and agents then hold back routine work.
   - Pass a reviewer's conditions to a coder only where they apply.
   - Ask for the report in plain, self-contained sentences, key point first, within the line limit.
 
-**Main session model:** the user talks to you on Opus 5.5 at `xhigh` (user's choice, 2026-11-29: a Fable 5.2 main session used up weekly limits too fast). Don't suggest Fable for the main session. If the user does pick Fable for a session: `high` effort is the right level, `xhigh` only for genuinely hard turns; Fable delegates readily, so the "does it need a subagent" check in section 4 still applies, and don't send a reviewer to re-check your own notes or plans.
+**Main session model:** the user talks to you on Opus 5.6 at `xhigh` (user's choice, 2026-11-29: a Fable 5.2 main session used up weekly limits too fast). Don't suggest Fable for the main session. If the user does pick Fable for a session: `high` effort is the right level, `xhigh` only for genuinely hard turns; Fable delegates readily, so the "does it need a subagent" check in section 4 still applies, and don't send a reviewer to re-check your own notes or plans.
 
 ## 5. Codex as an option when Claude is tight
 
@@ -111,7 +112,7 @@ If Claude is Yellow/Red and Codex's 5 h window is < 70 % and not blocked, you ma
 ## 6. Tell the user (one line), or ask
 
 **Inform (default, no question):** at the start of the job, one Turkish line with limits and the plan, e.g.
-> Kota: 5 saat %25 (tempo iyi), haftalık %67 (tempoda). Plan: scout (Opus 5.5·high) kodu tarar, coder (Opus 5.5·high) uygular, reviewer (Opus 5.5·xhigh) doğrular. ~20 dk sürer.
+> Kota: 5 saat %25 (tempo iyi), haftalık %67 (tempoda). Plan: scout (Opus 5.6·high) kodu tarar, coder (Opus 5.6·high) uygular, reviewer (Opus 5.6·xhigh) doğrular. ~20 dk sürer.
 
 In Yellow, add a short warning to that line: which window is high, its reset time, and that the plan keeps the same models unless the user wants to save quota, e.g. `Haftalık %82 (sarı, Pazar 01:00'de sıfırlanır); modeller aynı kalıyor, tasarruf istersen söyle.`
 
